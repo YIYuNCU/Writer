@@ -19,6 +19,7 @@ from .db import (
 )
 from .library import chapters, same_chapter, tree
 from .people import PERSON_FORMAT, People
+from .textutil import estimate_tokens
 from .timeline import (
     BatchTimeline,
     TimelineEvent,
@@ -270,20 +271,6 @@ async def save_template(data: Template):
 
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True)
-
-
-def estimate_tokens(text):
-    """Conservative tokenizer-agnostic estimate (CJK ~1 token, ASCII ~0.3)."""
-    cjk = ascii_chars = other = 0
-    for ch in text:
-        code = ord(ch)
-        if code >= 0x2E80:
-            cjk += 1
-        elif code < 128:
-            ascii_chars += 1
-        else:
-            other += 1
-    return int(cjk + ascii_chars * 0.3 + other * 0.8) + 8
 
 
 async def review_source(db, g, entry):
@@ -740,12 +727,16 @@ async def build(db, g, step, task=None, position=None):
                     lines.append("下一章入口：" + str(handoff["next_hint"]))
                 handoff_text = "\n".join(lines)
         style = g.style or current.meta.get("style") or book.info.get("style")
+        ledger_budget = min(
+            8000, max(1200, (cfg["context"] - cfg["max_tokens"]) // 4)
+        )
         ledger_text = await ledger_for_prompt(
             db,
             entries,
             current.id,
             task,
             include_current=(kind == "revise"),
+            max_tokens=ledger_budget,
         )
         values.update(
             timeline_ledger=ledger_text or "（暂无前文时间线）",
@@ -895,6 +886,7 @@ async def batch_timeline_prompt(db, request):
         task=None,
         include_current=True,
         exclude_ids=set(g.batch),
+        max_tokens=4000,
     )
     story = "\n".join(
         f"{e.title}：{e.content}" for e in entries if e.kind == "story"
@@ -951,6 +943,7 @@ async def batch_revise_prompt(db, request, step):
         task=None,
         include_current=True,
         exclude_ids=set(scope_ids),
+        max_tokens=4000,
     )
     def describe(e):
         return f"{e.title}：{e.content}"

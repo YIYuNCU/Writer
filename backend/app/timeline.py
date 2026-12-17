@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, text
 
 from .db import ChapterTimeline, Memory
+from .textutil import estimate_tokens
 
 
 def _text(value):
@@ -112,26 +113,106 @@ def normalize_events(events):
     return result
 
 
-def format_events(events) -> str:
+def format_events(events, compact=False) -> str:
     lines = []
     for index, event in enumerate(normalize_events(events), 1):
         time = event.get("time") or "时间未注明"
         parts = [f"{index}. 时间：{time}"]
-        if event.get("relative"):
+        if event.get("relative") and not compact:
             parts.append("相对：" + event["relative"])
-        if event.get("elapsed"):
+        if event.get("elapsed") and not compact:
             parts.append("间隔：" + event["elapsed"])
         if event.get("location"):
             parts.append("地点：" + event["location"])
         if event.get("characters"):
             parts.append("人物：" + "、".join(event["characters"]))
         parts.append("事件：" + event.get("event", ""))
-        if event.get("evidence"):
+        if event.get("evidence") and not compact:
             parts.append("依据：" + event["evidence"])
-        if event.get("confidence") and event["confidence"] != "explicit":
+        if (
+            event.get("confidence")
+            and event["confidence"] != "explicit"
+            and not compact
+        ):
             parts.append("置信：" + event["confidence"])
         lines.append("｜".join(parts))
     return "\n".join(lines)
+
+
+def _key_events(events):
+    events = normalize_events(events)
+    if len(events) <= 2:
+        return events
+    return [events[0], events[-1]]
+
+
+def _clip_tokens(text, max_tokens):
+    if max_tokens <= 0:
+        return ""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tokens(text[:mid] + "…") <= max_tokens:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + "…"
+
+
+def render_ledger_blocks(blocks, max_tokens=None):
+    """Render chapter timeline blocks with progressive compression.
+
+    Levels: full -> recent chapters full + older first/last key events ->
+    recent chapters only last event -> only latest chapter -> clipped text.
+    The most recent chapter (at least the previous chapter) is always kept.
+    """
+    blocks = [(title, normalize_events(events)) for title, events in blocks if events]
+    if not blocks:
+        return ""
+
+    def render(full_recent, mode):
+        lines = []
+        total = len(blocks)
+        for index, (title, events) in enumerate(blocks):
+            rank = total - 1 - index
+            if rank < full_recent:
+                lines.append(f"【{title}】")
+                lines.append(format_events(events))
+                continue
+            if mode == "ends":
+                kept = _key_events(events)
+            elif mode == "last":
+                kept = events[-1:]
+            else:
+                continue
+            if not kept:
+                continue
+            lines.append(f"【{title}】（已压缩，共 {len(events)} 条）")
+            lines.append(format_events(kept, compact=True))
+        return "\n".join(lines)
+
+    full = render(len(blocks), "full")
+    if max_tokens is None or estimate_tokens(full) <= max_tokens:
+        return full
+    levels = [
+        (5, "ends"),
+        (3, "ends"),
+        (3, "last"),
+        (1, "last"),
+        (0, "last"),
+    ]
+    for full_recent, mode in levels:
+        text = render(full_recent, mode)
+        if text and estimate_tokens(text) <= max_tokens:
+            return text
+    # Extreme fallback: latest chapter's last event only, clipped if needed.
+    latest_title, latest_events = blocks[-1]
+    text = f"【{latest_title}】\n" + format_events(latest_events[-1:], compact=True)
+    if estimate_tokens(text) <= max_tokens:
+        return text
+    return _clip_tokens(text, max_tokens)
 
 
 async def timeline_records(db, pid):
@@ -203,6 +284,7 @@ async def ledger_for_prompt(
     task=None,
     include_current=False,
     exclude_ids=None,
+    max_tokens=None,
 ):
     from .library import chapters
 
@@ -211,7 +293,7 @@ async def ledger_for_prompt(
     selected = ordered[: index + (1 if include_current else 0)]
     excluded = set(exclude_ids or ())
     records = await timeline_records(db, entries[0].project_id if entries else "")
-    lines = []
+    blocks = []
     for chapter in selected:
         if chapter.id in excluded:
             continue
@@ -219,14 +301,12 @@ async def ledger_for_prompt(
         events = record.events if record else []
         if not events:
             events = await memory_events(db, chapter.project_id, chapter.id)
-        if not events:
-            continue
-        lines.append(f"【{chapter.title}】")
-        lines.append(format_events(events))
-    if not lines and selected:
+        if events:
+            blocks.append((chapter.title, events))
+    if not blocks and selected:
         last = selected[-1]
         return f"上一章（{last.title}）暂无时间线记录，请依据章纲与前情保持时间连续。"
-    return "\n".join(lines)
+    return render_ledger_blocks(blocks, max_tokens=max_tokens)
 
 
 async def book_ledger(db, pid, entries=None):

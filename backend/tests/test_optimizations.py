@@ -1037,6 +1037,45 @@ def test_review_carries_lore_and_research_materials(api, monkeypatch):
     assert research["id"]
 
 
+def test_progressive_timeline_ledger_compression():
+    from app.context import estimate_tokens
+    from app.timeline import render_ledger_blocks
+
+    blocks = [
+        (
+            f"第{i}章",
+            [
+                {
+                    "order": j,
+                    "time": f"第{i}日{j}时",
+                    "location": "港口",
+                    "characters": ["林深"],
+                    "event": f"事件{i}-{j}",
+                    "evidence": "原文依据" + "长" * 20,
+                    "confidence": "explicit",
+                }
+                for j in range(1, 5)
+            ],
+        )
+        for i in range(1, 9)
+    ]
+    full = render_ledger_blocks(blocks)
+    assert "【第1章】" in full and "事件1-1" in full
+    assert "依据：" in full and "依据：" in render_ledger_blocks(blocks, max_tokens=99999)
+    tight = render_ledger_blocks(blocks, max_tokens=260)
+    assert estimate_tokens(tight) <= 260
+    assert "【第8章】" in tight and "事件8-4" in tight
+    assert "依据：" not in tight
+    assert len(tight) < len(full)
+    # A moderate budget keeps recent chapters full while compressing old ones.
+    moderate_budget = max(260, estimate_tokens(full) // 2)
+    moderate = render_ledger_blocks(blocks, max_tokens=moderate_budget)
+    assert estimate_tokens(moderate) <= moderate_budget
+    assert "【第8章】" in moderate
+    assert "事件8-4" in moderate
+    assert "（已压缩" in moderate
+
+
 def test_handoff_and_layered_history_context(api, monkeypatch):
     prompts = []
 
