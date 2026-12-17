@@ -166,6 +166,14 @@ def _pick(records, chapter_id, task_id="", allow_pending=False):
     return None
 
 
+async def chapter_events(db, pid, chapter_id, task_id=""):
+    records = await timeline_records(db, pid)
+    record = _pick(records, chapter_id, task_id)
+    if record and record.events:
+        return normalize_events(record.events)
+    return await memory_events(db, pid, chapter_id)
+
+
 async def memory_events(db, pid, chapter_id):
     memory = await db.scalar(
         select(Memory)

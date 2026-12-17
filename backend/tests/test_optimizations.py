@@ -1037,6 +1037,106 @@ def test_review_carries_lore_and_research_materials(api, monkeypatch):
     assert research["id"]
 
 
+def test_handoff_and_layered_history_context(api, monkeypatch):
+    prompts = []
+
+    async def fake(self, prompt, structured):
+        text = str(prompt)
+        prompts.append(text)
+        if "提取章节摘要" in text:
+            import re
+
+            match = re.search(r"待分析正文：正文(\d+)", text)
+            index = match[1] if match else "1"
+            yield json.dumps(
+                {
+                    "summary": "摘要" + index,
+                    "characters": ["人物状态" + index],
+                    "timeline": ["第一日"],
+                    "clues": ["线索" + index],
+                    "events": [],
+                    "handoff": {
+                        "end_time": "第一日夜晚",
+                        "end_location": "港口" + index,
+                        "present_characters": ["林深"],
+                        "open_threads": ["未解之谜" + index],
+                        "next_hint": "下一章入口" + index,
+                    },
+                },
+                ensure_ascii=False,
+            ), {}
+        elif "对照" in text:
+            yield json.dumps({"issues": []}), {}
+        else:
+            yield "其他", {}
+
+    monkeypatch.setattr(Provider, "stream", fake)
+    book, root, ch1 = setup(api)
+    pid = ch1["project_id"]
+    chapters = [ch1]
+    for n in range(2, 7):
+        chapters.append(
+            ok(
+                api.post(
+                    book + "/outline",
+                    json={
+                        "kind": "chapter",
+                        "title": f"第{n}章",
+                        "parent": root["id"],
+                        "content": f"第{n}章章纲",
+                    },
+                )
+            )
+        )
+    for index, chapter in enumerate(chapters[:5], 1):
+        current = ok(api.get("chapters/" + chapter["id"]))
+        ok(
+            api.patch(
+                "entries/" + chapter["id"],
+                json={"rev": current["rev"], "body": f"正文{index}"},
+            )
+        )
+        ok(
+            api.post(
+                "generations",
+                json={
+                    "project_id": pid,
+                    "kind": "review",
+                    "target": chapter["id"],
+                },
+            )
+        )
+        data = wait(api, book)
+        review = next(
+            m
+            for m in reversed(data["memory"])
+            if m["target"] == chapter["id"] and m["status"] == "pending"
+        )
+        ok(api.post("memory-changes/" + review["id"] + "/confirm"))
+    preview = ok(
+        api.post(
+            "generations/preview",
+            json={
+                "project_id": pid,
+                "kind": "write",
+                "target": chapters[5]["id"],
+            },
+        )
+    )["prompt"]
+    assert "上一章交接" in preview
+    assert "下一章入口：下一章入口5" in preview
+    assert "未结线索：未解之谜5" in preview
+    assert "地点：港口5" in preview
+    assert "在场人物：林深" in preview
+    # Older chapters are compacted to frozen summary + clues; recent chapters
+    # keep richer character state details.
+    assert "摘要1" in preview and "线索1" in preview
+    assert "人物状态1" not in preview
+    assert "摘要2" in preview and "人物状态2" not in preview
+    assert "人物状态5" in preview and "线索5" in preview
+    assert "人物状态4" in preview
+
+
 def test_bootstrap_ai_state_and_lifecycle(api, monkeypatch):
     book, root, ch = setup(api)
     pid = ch["project_id"]
