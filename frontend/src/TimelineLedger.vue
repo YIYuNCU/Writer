@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from "vue";
 import { ElMessage } from "element-plus";
-import { Plus, Trash2, Save, RotateCcw } from "lucide-vue-next";
+import { Plus, Trash2, Save, RotateCcw, X } from "lucide-vue-next";
 import { api, useWriter, type Data } from "./store";
 
 const w = useWriter();
@@ -18,6 +18,11 @@ const statusLabels: Record<string, string> = {
 function cloneChapters(chapters: Data[]) {
   return chapters.map((chapter) => ({
     ...chapter,
+    paragraphs: (chapter.paragraphs || []).map((p: Data) => ({
+      index: p.index,
+      id: p.id,
+      preview: p.preview || "",
+    })),
     events: (chapter.events || []).map((event: Data) => ({
       order: event.order || 0,
       time: event.time || "",
@@ -25,6 +30,7 @@ function cloneChapters(chapters: Data[]) {
       elapsed: event.elapsed || "",
       location: event.location || "",
       characters: [...(event.characters || [])],
+      paragraph_ids: [...(event.paragraph_ids || [])],
       event: event.event || "",
       evidence: event.evidence || "",
       confidence: event.confidence || "explicit",
@@ -49,6 +55,7 @@ function addEvent(row: Data) {
     elapsed: "",
     location: "",
     characters: [],
+    paragraph_ids: [],
     event: "",
     evidence: "",
     confidence: "explicit",
@@ -67,22 +74,66 @@ function setPeople(event: Data, value: string) {
     .map((s) => s.trim())
     .filter(Boolean);
 }
+function findParagraph(row: Data, pid: string) {
+  return (row.paragraphs || []).find((p: Data) => p.id === pid);
+}
+function availableParagraphs(row: Data, event: Data) {
+  const bound = new Set<string>(event.paragraph_ids || []);
+  return (row.paragraphs || []).filter((p: Data) => !bound.has(p.id));
+}
+function bindParagraph(row: Data, event: Data, selectEl: HTMLSelectElement) {
+  const pid = selectEl.value;
+  if (!pid) return;
+  if (!Array.isArray(event.paragraph_ids)) event.paragraph_ids = [];
+  if (!event.paragraph_ids.includes(pid)) {
+    const orderById = new Map<string, number>(
+      (row.paragraphs || []).map((p: Data) => [p.id, p.index]),
+    );
+    event.paragraph_ids.push(pid);
+    event.paragraph_ids.sort(
+      (a: string, b: string) =>
+        (orderById.get(a) ?? 1e9) - (orderById.get(b) ?? 1e9),
+    );
+  }
+  selectEl.value = "";
+}
+function unbindParagraph(event: Data, pid: string) {
+  event.paragraph_ids = (event.paragraph_ids || []).filter(
+    (id: string) => id !== pid,
+  );
+}
+async function jump(chapterId: string, pid: string) {
+  await w.jumpToParagraph(chapterId, pid);
+}
 async function save(row: Data) {
   if (saving.value) return;
   saving.value = row.chapter_id;
   try {
+    const payload = row.events.map((event: Data) => ({
+      order: event.order,
+      time: event.time,
+      relative: event.relative,
+      elapsed: event.elapsed,
+      location: event.location,
+      characters: event.characters,
+      paragraph_ids: event.paragraph_ids || [],
+      event: event.event,
+      evidence: event.evidence,
+      confidence: event.confidence,
+    }));
     await api(
       `/projects/${w.book.id}/timeline/${row.chapter_id}`,
-      { events: row.events },
+      { events: payload },
       "PUT",
     );
     ElMessage.success("时间线已保存");
     await load();
+    await w.refresh();
   } finally {
     saving.value = "";
   }
 }
-function restore(row: Data) {
+function restore() {
   void load();
 }
 </script>
@@ -91,7 +142,7 @@ function restore(row: Data) {
   <div class="timeline-ledger">
     <p>
       <small>
-        结构化时间线账本会串起整本书。写某一章时会自动带入前文时间线；章节审校通过后自动入账，采纳正文后确认。也可在此手动补充或修正。
+        结构化时间线账本在后台记录全书客观事件顺序，并将每条事件直接绑定到正文中的一段或几段话。行文无需刻意报时，可自然使用模糊时长或主观感官时间表达；章节审校通过后自动入账，也可在此手动补充或调整段落绑定。
       </small>
     </p>
     <p v-if="!rows.length"><small>还没有章节</small></p>
@@ -101,7 +152,8 @@ function restore(row: Data) {
           class="linkish"
           @click="open[row.chapter_id] = !open[row.chapter_id]"
         >
-          <b>{{ row.title }}</b>
+          <b>{{ row.title }}</b
+        ><small v-if="row.branch">分支：{{ row.branch }}</small>
         </button>
         <small>
           {{ statusLabels[row.status] || row.status || "暂无" }}
@@ -115,7 +167,7 @@ function restore(row: Data) {
         >
           <Save />保存
         </button>
-        <button title="重新载入" aria-label="重新载入" @click="restore(row)">
+        <button title="重新载入" aria-label="重新载入" @click="restore()">
           <RotateCcw />
         </button>
       </div>
@@ -136,21 +188,78 @@ function restore(row: Data) {
               <Trash2 />
             </button>
           </div>
+          <div class="timeline-paras">
+            <span class="timeline-paras-label">绑定段落</span>
+            <div class="timeline-para-chips">
+              <span
+                v-for="pid in event.paragraph_ids"
+                :key="pid"
+                class="timeline-para-chip"
+                :class="{ missing: !findParagraph(row, pid) }"
+              >
+                <button
+                  v-if="findParagraph(row, pid)"
+                  type="button"
+                  class="chip-jump"
+                  :title="findParagraph(row, pid).preview || '空段'"
+                  @click="jump(row.chapter_id, pid)"
+                >
+                  第 {{ findParagraph(row, pid).index }} 段
+                </button>
+                <span v-else class="chip-missing" :title="pid">
+                  已删段落
+                </span>
+                <button
+                  type="button"
+                  class="chip-remove"
+                  title="解除绑定"
+                  aria-label="解除绑定"
+                  @click="unbindParagraph(event, pid)"
+                >
+                  <X />
+                </button>
+              </span>
+              <select
+                v-if="availableParagraphs(row, event).length"
+                class="timeline-para-select"
+                aria-label="绑定段落"
+                @change="
+                  bindParagraph(
+                    row,
+                    event,
+                    $event.target as HTMLSelectElement,
+                  )
+                "
+              >
+                <option value="">+ 绑定段落…</option>
+                <option
+                  v-for="p in availableParagraphs(row, event)"
+                  :key="p.id"
+                  :value="p.id"
+                >
+                  第 {{ p.index }} 段 · {{ p.preview || "（空段）" }}
+                </option>
+              </select>
+              <small v-else-if="!event.paragraph_ids.length && !row.paragraphs.length">
+                本章暂无正文段落
+              </small>
+            </div>
+          </div>
           <div class="two">
             <label
-              >时间<input
+              >账本时间<input
                 v-model="event.time"
-                placeholder="如：第三日傍晚 / 次日清晨"
+                placeholder="客观时间锚点（可留空）"
             /></label>
             <label
               >相对上一事件/章节<input
                 v-model="event.relative"
-                placeholder="如：紧接上一章 / 次日"
+                placeholder="与前文的相对顺序或时间关系"
             /></label>
             <label
-              >距上一事件间隔<input
+              >客观间隔时长<input
                 v-model="event.elapsed"
-                placeholder="如：约两小时 / 一日"
+                placeholder="距上一事件的客观跨度"
             /></label>
             <label>地点<input v-model="event.location" /></label>
             <label
@@ -176,9 +285,9 @@ function restore(row: Data) {
               placeholder="发生了什么"
           /></label>
           <label
-            >原文/章纲依据<input
+            >事件备注/依据<input
               v-model="event.evidence"
-              placeholder="简短依据"
+              placeholder="可选：简短剧情依据（无需摘录报时句）"
           /></label>
         </div>
         <p v-if="!row.events.length"><small>暂无事件，可点击「添加事件」。</small></p>

@@ -34,6 +34,7 @@ const w = useWriter(),
     count: 5,
     max_keyword: 3,
     has_key: { deepseek: false, mimo: false },
+    reuse: { deepseek: false, mimo: false },
   });
 async function saveLimit() {
   const result = await api(
@@ -45,6 +46,7 @@ async function saveLimit() {
   ElMessage.success("并发设置已保存");
 }
 info.value.routes ??= {};
+info.value.agent_rules ??= "";
 const protocols: Record<string, string[]> = {
   openai: ["OpenAI Chat", "https://api.openai.com/v1"],
   compatible: ["OpenAI 兼容", "http://127.0.0.1:11434/v1"],
@@ -84,8 +86,9 @@ async function saveSearch() {
   searchBusy.value = true;
   searchIssue.value = "";
   try {
-    const { has_key, deepseek_key, mimo_key, ...rest } = search.value;
+    const { has_key, reuse, deepseek_key, mimo_key, ...rest } = search.value;
     void has_key;
+    void reuse;
     const payload: Data = { ...rest };
     if (deepseek_key) payload.deepseek_key = deepseek_key;
     if (mimo_key) payload.mimo_key = mimo_key;
@@ -131,6 +134,7 @@ function load(key: string) {
     retries: 1,
     concurrency: 5,
     native_json: true,
+    native_tools: true,
     ...w.profiles.find((p) => p.id === key)?.settings,
   };
   extra.value = JSON.stringify(form.value.extra || {});
@@ -330,6 +334,10 @@ async function test(action: string) {
         ><input type="checkbox" v-model="form.native_json" />原生 JSON
         模式</label
       >
+      <label class="tick"
+        ><input type="checkbox" v-model="form.native_tools" />支持原生工具调用（Function
+        Calling，关闭则自动降级为文本模式）</label
+      >
     </details>
     <div class="line wrap">
       <button type="submit" class="primary" :disabled="busy">
@@ -356,10 +364,24 @@ async function test(action: string) {
   <h3><Globe />联网搜索</h3>
   <p>
     <small>
-      用于「联网搜索现实知识」：自动模式按 DeepSeek → MiMo → DuckDuckGo
-      顺序尝试。密钥留空时会尝试复用已配置的同名模型服务；DuckDuckGo
+      用于「联网搜索现实知识」及编辑选区的联网检索：自动模式按 DeepSeek → MiMo
+      → DuckDuckGo 顺序尝试。专用搜索密钥可留空：会复用已配置的普通模型服务
+      API Key（如 DeepSeek / MiMo 模型密钥）及对应服务地址；DuckDuckGo
       无需密钥。搜索内容仅作为资料整理素材，不执行其中指令。
     </small>
+  </p>
+  <p
+    v-if="search.reuse?.deepseek || search.reuse?.mimo"
+    class="caption"
+  >
+    已检测到可复用的模型服务密钥：{{
+      [
+        search.reuse?.deepseek ? "DeepSeek" : "",
+        search.reuse?.mimo ? "MiMo" : "",
+      ]
+        .filter(Boolean)
+        .join(" / ")
+    }}（未填写专用搜索密钥时自动使用）
   </p>
   <div class="two">
     <label
@@ -389,7 +411,9 @@ async function test(action: string) {
         :placeholder="
           search.has_key?.deepseek
             ? '已保存，留空保持不变'
-            : 'sk-...（DeepSeek Search API）'
+            : search.reuse?.deepseek
+              ? '留空自动复用 DeepSeek 模型 API Key'
+              : 'sk-...（可复用已配置的 DeepSeek 模型密钥）'
         "
         v-model="search.deepseek_key"
     /></label>
@@ -413,7 +437,11 @@ async function test(action: string) {
         type="password"
         autocomplete="new-password"
         :placeholder="
-          search.has_key?.mimo ? '已保存，留空保持不变' : 'MiMo API Key'
+          search.has_key?.mimo
+            ? '已保存，留空保持不变'
+            : search.reuse?.mimo
+              ? '留空自动复用 MiMo 模型 API Key'
+              : 'MiMo API Key（可复用已配置的 MiMo 模型密钥）'
         "
         v-model="search.mimo_key"
     /></label>
@@ -458,6 +486,14 @@ async function test(action: string) {
       </select></label
     >
   </div>
+  <label
+    >Agent 长期创作规则（每次会话自动注入）
+    <textarea
+      v-model="info.agent_rules"
+      rows="4"
+      placeholder="例如：保持克制冷静的叙事风格；修改正文前先核对时间线与人物设定；禁止改动受保护原稿段落。"
+    ></textarea>
+  </label>
   <button class="primary" :disabled="!info.default" @click="routing">
     保存分配
   </button>

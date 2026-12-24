@@ -33,6 +33,7 @@ import {
   Menu,
   Sparkles,
   Trash2,
+  GitBranch,
   ChevronUp,
 } from "lucide-vue-next";
 import { ElMessageBox } from "element-plus";
@@ -70,12 +71,16 @@ window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     focus.value = false;
     menu.value = false;
+    if (!w.modal && w.agentExpanded) w.agentExpanded = false;
   }
   if (e.ctrlKey && e.key === "s") {
     e.preventDefault();
     w.flush();
   }
 });
+const agentFull = computed(
+  () => w.right && !focus.value && w.side === "Agent" && w.agentExpanded,
+);
 const nav: Record<string, any> = {
   character: Users,
   relation: Waypoints,
@@ -92,15 +97,25 @@ const items = (type: string) =>
         : e.kind === type,
     )
     .sort((a, b) => a.position - b.position);
-const tree = computed(() =>
-  w
-    .children(w.story.id)
-    .flatMap((e) =>
-      e.kind === "volume" && !closed.value.includes(e.id)
-        ? [e, ...w.children(e.id)]
-        : [e],
-    ),
-);
+function outlineRows(list: Entry[]): Entry[] {
+  const rows: Entry[] = [];
+  for (const e of [...list].sort((a, b) => a.position - b.position)) {
+    if (e.kind === "scene") continue;
+    rows.push(e);
+    if (e.kind === "volume" && !closed.value.includes(e.id)) {
+      rows.push(...outlineRows(w.children(e.id)));
+    } else if (e.kind === "chapter") {
+      for (const branch of w.children(e.id).filter((x) => x.kind === "branch")) {
+        rows.push(branch);
+        if (!closed.value.includes(branch.id)) {
+          rows.push(...outlineRows(w.children(branch.id)));
+        }
+      }
+    }
+  }
+  return rows;
+}
+const tree = computed(() => outlineRows(w.children(w.story.id)));
 function fold(id: string) {
   closed.value = closed.value.includes(id)
     ? closed.value.filter((i) => i !== id)
@@ -156,7 +171,9 @@ async function drop(e: Entry) {
   dropTarget.value = "";
 }
 async function move(e: Entry, delta: number) {
-  const siblings = w.children(e.parent);
+  const siblings = w
+    .children(e.parent)
+    .filter((x) => x.kind !== "scene" && (e.kind !== "branch" || x.kind === "branch"));
   const index = siblings.findIndex((x) => x.id === e.id);
   const target = siblings[index + delta];
   if (!target) return;
@@ -184,7 +201,13 @@ function startChapter() {
   const e = w.current;
   w.add(
     "chapter",
-    e.kind === "volume" ? e.id : e.kind === "chapter" ? e.parent : w.story.id,
+    e.kind === "branch"
+      ? e.id
+      : e.kind === "volume"
+        ? e.id
+        : e.kind === "chapter"
+          ? e.parent
+          : w.story.id,
   );
 }
 </script>
@@ -249,6 +272,7 @@ function startChapter() {
         @click="
           w.left = false;
           w.right = false;
+          w.agentExpanded = false;
         "
       />
       <aside v-if="w.left && !focus" class="library">
@@ -281,9 +305,12 @@ function startChapter() {
             <div class="line caption">
               章节目录
               <div class="grow" />
-              <button title="新建卷" @click="w.add('volume', w.story.id)">
-                <Folder /></button
-              ><button title="新建章节" @click="startChapter"><Plus /></button>
+              <template v-if="!w.isShort"
+                ><button title="新建卷" @click="w.add('volume', w.story.id)">
+                  <Folder /></button
+                ><button title="新建章节" @click="startChapter">
+                  <Plus /></button></template
+              >
             </div>
             <div
               v-for="e in tree"
@@ -292,12 +319,13 @@ function startChapter() {
               :class="[
                 {
                   chosen: e.id === w.selected,
-                  nested: e.kind === 'chapter' && e.parent !== w.story.id,
+                  nested: (e.kind === 'chapter' && e.parent !== w.story.id) || e.kind === 'branch',
                   volume: e.kind === 'volume',
+                  branch: e.kind === 'branch',
                 },
                 dropClass(e),
               ]"
-              draggable="true"
+              :draggable="!w.isShort"
               tabindex="0"
               @dragstart="dragged = e"
               @dragover.prevent="dragOver(e, $event)"
@@ -317,13 +345,23 @@ function startChapter() {
                   /></button
                 ><FolderOpen v-if="!closed.includes(e.id)" /><Folder
                   v-else /></template
+              ><template v-else-if="e.kind === 'branch'"
+                ><button
+                  title="展开或折叠"
+                  :aria-label="closed.includes(e.id) ? '展开分支' : '折叠分支'"
+                  @click.stop="fold(e.id)"
+                >
+                  <ChevronRight v-if="closed.includes(e.id)" /><ChevronDown
+                    v-else
+                  /></button
+                ><GitBranch /></template
               ><FileText v-else /> <span>{{ e.title }}</span><Lock
                 v-if="e.locked"
               /><i v-if="e.stale" title="待复核" class="dot warn" /><b
                 v-else-if="e.kind === 'chapter' && (e.word_count ?? e.body)"
                 >{{ e.word_count ?? count(e.body) }}</b
               >
-              <span class="row-move" @click.stop>
+              <span class="row-move" v-if="!w.isShort" @click.stop>
                 <button
                   title="上移"
                   aria-label="上移"
@@ -340,13 +378,16 @@ function startChapter() {
                 </button>
               </span>
             </div>
-            <button class="row new" @click="startChapter">
+            <button class="row new" v-if="!w.isShort" @click="startChapter">
               <Plus />新建章节
             </button>
           </template>
           <template v-else>
             <button class="row" @click="w.show('参考文章')">
               <Paperclip />参考文章与原稿
+            </button>
+            <button class="row" @click="w.show('时间线账本')">
+              <Waypoints />时间线账本
             </button>
             <div v-for="(icon, key) in nav" :key="key">
               <div class="row volume" @click="fold(String(key))">
@@ -392,7 +433,7 @@ function startChapter() {
           >
         </div>
       </aside>
-      <main>
+      <main v-show="!agentFull">
         <div class="tabs">
           <button
             v-if="!w.left && !focus"
@@ -403,7 +444,9 @@ function startChapter() {
           </button>
           <button
             v-for="t in w.current.kind === 'chapter'
-              ? ['正文', '章纲', '场景', '历史版本']
+              ? w.isShort
+                ? ['正文', '事件线', '历史版本']
+                : ['正文', '章纲', '场景', '历史版本']
               : ['设定', '历史版本']"
             :class="{ active: w.tab === t }"
             @click="w.flush().then(() => (w.tab = t)).catch(() => {})"

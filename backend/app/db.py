@@ -235,6 +235,57 @@ class Usage(Owned):
     error: Mapped[str] = mapped_column(default="")
 
 
+class AgentSession(Owned):
+    __tablename__ = "agent_sessions"
+    title: Mapped[str] = mapped_column(default="新会话")
+    mode: Mapped[str] = mapped_column(default="ask")
+    status: Mapped[str] = mapped_column(default="idle")
+    active_entry_id: Mapped[str] = mapped_column(default="")
+    profile_id: Mapped[str] = mapped_column(default="")
+    total_tokens: Mapped[int] = mapped_column(default=0)
+    turn_count: Mapped[int] = mapped_column(default=0)
+    meta: Mapped[dict] = mapped_column(default=dict)
+    updated: Mapped[str] = mapped_column(default=now)
+    archived: Mapped[bool] = mapped_column(default=False)
+
+
+class AgentMessage(Owned):
+    __tablename__ = "agent_messages"
+    session_id: Mapped[str] = mapped_column(index=True)
+    seq: Mapped[int] = mapped_column(default=0)
+    turn_id: Mapped[str] = mapped_column(default="", index=True)
+    role: Mapped[str]
+    content: Mapped[str] = mapped_column(default="")
+    reasoning: Mapped[str] = mapped_column(default="")
+    tool_calls: Mapped[list] = mapped_column(default=list)
+    tool_call_id: Mapped[str] = mapped_column(default="")
+    tool_name: Mapped[str] = mapped_column(default="")
+    meta: Mapped[dict] = mapped_column(default=dict)
+    compacted: Mapped[bool] = mapped_column(default=False)
+
+
+class AgentApproval(Owned):
+    __tablename__ = "agent_approvals"
+    session_id: Mapped[str] = mapped_column(index=True)
+    turn_id: Mapped[str] = mapped_column(index=True)
+    tool_call_id: Mapped[str]
+    tool_name: Mapped[str]
+    arguments: Mapped[dict] = mapped_column(default=dict)
+    preview: Mapped[dict] = mapped_column(default=dict)
+    status: Mapped[str] = mapped_column(default="pending")
+    decision_note: Mapped[str] = mapped_column(default="")
+
+
+class AgentCheckpoint(Owned):
+    __tablename__ = "agent_checkpoints"
+    session_id: Mapped[str] = mapped_column(index=True)
+    turn_id: Mapped[str] = mapped_column(index=True)
+    label: Mapped[str] = mapped_column(default="")
+    snapshots: Mapped[list] = mapped_column(default=list)
+    timeline_snapshots: Mapped[list] = mapped_column(default=list)
+    restored: Mapped[bool] = mapped_column(default=False)
+
+
 FINGERPRINT_EXCLUDE = {
     "id",
     "project_id",

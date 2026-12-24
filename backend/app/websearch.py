@@ -118,16 +118,80 @@ async def load_settings(db):
     return settings, has_key
 
 
+def _profile_host(settings) -> str:
+    try:
+        return (urlsplit(str(settings.get("base_url") or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _profile_host_matches(provider: str, host: str) -> bool:
+    if provider == "deepseek":
+        return host == "api.deepseek.com" or host.endswith(".deepseek.com")
+    if provider == "mimo":
+        return host.endswith("xiaomimimo.com") or host.endswith("mimo.mi.com")
+    return False
+
+
+def _profile_matches_provider(provider: str, settings) -> bool:
+    if _profile_host_matches(provider, _profile_host(settings)):
+        return True
+    model = str(settings.get("model") or "").strip().lower()
+    name = str(settings.get("name") or "").strip().lower()
+    if provider == "deepseek":
+        return "deepseek" in model or "deepseek" in name
+    if provider == "mimo":
+        return "mimo" in model or "mimo" in name
+    return False
+
+
+def _profile_search_key(profiles, provider: str):
+    """Return a matching model profile's key/bundle without sending it elsewhere."""
+    candidates = [
+        profile
+        for profile in profiles
+        if profile.has_key and _profile_matches_provider(provider, profile.settings or {})
+    ]
+    candidates.sort(
+        key=lambda profile: (
+            0
+            if _profile_host_matches(
+                provider, _profile_host(profile.settings or {})
+            )
+            else 1
+        )
+    )
+    for profile in candidates:
+        try:
+            key = keyring.get_password("Writer.Local", profile.id)
+        except Exception:
+            key = None
+        if key:
+            return key, profile
+    return None, None
+
+
+async def reuse_available(db):
+    profiles = list(await db.scalars(select(Profile)))
+    available = {}
+    for provider in ("deepseek", "mimo"):
+        key, _profile = _profile_search_key(profiles, provider)
+        available[provider] = bool(key)
+    return available
+
+
 @router.get("/settings/search")
 async def get_search_settings():
     async with Session() as db:
         settings, has_key = await load_settings(db)
+        reuse = await reuse_available(db)
     return {
         **settings,
         "has_key": {
             "deepseek": bool(has_key.get("deepseek")),
             "mimo": bool(has_key.get("mimo")),
         },
+        "reuse": reuse,
     }
 
 
@@ -180,6 +244,7 @@ async def save_search_settings(data: SearchConfig):
                 "deepseek": bool(has_key.get("deepseek")),
                 "mimo": bool(has_key.get("mimo")),
             },
+            "reuse": await reuse_available(db),
         }
 
 
@@ -195,35 +260,20 @@ async def _credentials(db, provider, settings, has_key):
         except Exception:
             raise ModelError("系统凭据不可用，无法读取搜索密钥") from None
     if not key:
-        for profile in profiles:
-            if not profile.has_key:
-                continue
+        key, profile = _profile_search_key(profiles, provider)
+        if key and profile is not None:
             ps = profile.settings or {}
-            host = (urlsplit(ps.get("base_url", "")).hostname or "").lower()
-            if provider == "deepseek" and host == "api.deepseek.com":
-                try:
-                    key = keyring.get_password("Writer.Local", profile.id)
-                except Exception:
-                    key = None
-                if key:
-                    base = ps.get("base_url") or base
-                    break
-            if provider == "mimo" and (
-                host.endswith("xiaomimimo.com") or host.endswith("mimo.mi.com")
+            base = ps.get("base_url") or base
+            if provider == "mimo" and settings.get("mimo_model") in (
+                None,
+                "",
+                DEFAULT_CONFIG["mimo_model"],
             ):
-                try:
-                    key = keyring.get_password("Writer.Local", profile.id)
-                except Exception:
-                    key = None
-                if key:
-                    base = ps.get("base_url") or base
-                    if settings.get("mimo_model") in (None, "", DEFAULT_CONFIG["mimo_model"]):
-                        model = ps.get("model") or model
-                    break
+                model = ps.get("model") or model
     if not key:
         label = "DeepSeek" if provider == "deepseek" else "MiMo"
         raise ModelError(
-            f"未配置 {label} 搜索 API Key，请在设置→联网搜索中填写，或先配置 {label} 模型服务"
+            f"未配置 {label} 搜索 API Key：请在设置→联网搜索中填写，或在模型服务中配置 {label} 模型以复用其 API Key"
         )
     return key, api_root(base), model
 

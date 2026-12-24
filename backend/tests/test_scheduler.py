@@ -474,7 +474,10 @@ def test_upgrade_old_schema(scratch_dir):
         backup_before_upgrade(scratch_dir)
         with engine.begin() as conn:
             migrate(conn)
-            assert conn.scalar(text("select version_num from alembic_version")) == "005"
+            assert (
+                conn.scalar(text("select version_num from alembic_version"))
+                == "006"
+            )
             assert conn.scalar(text("select title from projects")) == "原作"
             assert conn.execute(
                 text("select elapsed,error,position from usage_records")

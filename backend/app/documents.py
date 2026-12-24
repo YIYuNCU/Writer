@@ -12,6 +12,7 @@ from docx import Document as Word
 from fastapi import APIRouter, Form, HTTPException, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from markdown_it import MarkdownIt
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from .db import (
@@ -36,7 +37,7 @@ from .db import (
     uid,
     write,
 )
-from .library import New, chapters, create_entry, to_doc
+from .library import New, chapters, create_entry, invalidate, reject_short, to_doc
 
 router = APIRouter()
 limit = 32 * 1024 * 1024
@@ -46,7 +47,7 @@ heading = re.compile(
 )
 
 
-def parse(name, data):
+def parse(name, data, mode="auto", pattern="", max_chars=3000):
     suffix = Path(name).suffix.lower()
     check(suffix in {".docx", ".txt", ".md", ".markdown"}, "不支持该文件格式", 422)
     lines = []
@@ -78,17 +79,70 @@ def parse(name, data):
             elif suffix == ".txt" and s.startswith("【章节】"):
                 lines.append((True, s[4:]))
             else:
-                lines.append((bool(heading.match(s.strip())), s))
+                lines.append((False, s))
     groups = []
-    for is_title, s in lines:
-        if is_title:
-            groups.append((s.strip() or "未命名", []))
+    if mode == "size":
+        paragraphs = [s for _, s in lines]
+        pieces = []
+        for s in paragraphs:
+            if not s.strip():
+                pieces.append(s)
+            else:
+                for k in range(0, len(s), max_chars):
+                    pieces.append(s[k : k + max_chars])
+        current = []
+        size = 0
+
+        def flush():
+            nonlocal current, size
+            while current and not current[0].strip():
+                current.pop(0)
+            while current and not current[-1].strip():
+                current.pop()
+            if any(s.strip() for s in current):
+                title = f"第{len(groups) + 1}章"
+                if current and heading.match(current[0].strip()):
+                    title = current[0].strip()
+                    current = current[1:]
+                groups.append((title, current))
+            current = []
+            size = 0
+
+        for piece in pieces:
+            if not piece.strip():
+                if current:
+                    current.append(piece)
+                continue
+            if current and size + len(piece) > max_chars:
+                flush()
+            current.append(piece)
+            size += len(piece)
+        flush()
+    else:
+        if mode == "regex":
+            check(pattern.strip(), "请填写拆分规则", 422)
+            try:
+                pattern_re = re.compile(pattern)
+            except re.error:
+                raise HTTPException(422, "拆分规则无效") from None
+
+            def is_title(line, forced):
+                return forced or bool(pattern_re.search(line.strip()))
+
         else:
-            if not groups:
-                if not s.strip():
-                    continue
-                groups.append((Path(name).stem, []))
-            groups[-1][1].append(s)
+
+            def is_title(line, forced):
+                return forced or bool(heading.match(line.strip()))
+
+        for forced, s in lines:
+            if is_title(s, forced):
+                groups.append((s.strip() or "未命名", []))
+            else:
+                if not groups:
+                    if not s.strip():
+                        continue
+                    groups.append((Path(name).stem, []))
+                groups[-1][1].append(s)
     chunks = []
     for chapter, (title, paras) in enumerate(groups):
         text = "\n".join(paras).strip("\n")
@@ -105,6 +159,29 @@ def parse(name, data):
     return chunks
 
 
+class SplitOptions(BaseModel):
+    mode: Literal["auto", "regex", "size"] = "auto"
+    pattern: str = Field("", max_length=200)
+    max_chars: int = Field(3000, ge=100, le=100000)
+
+
+def split_summary(chunks):
+    result = []
+    for chunk in chunks:
+        if not result or result[-1]["chapter"] != chunk["chapter"]:
+            result.append(
+                {
+                    "chapter": chunk["chapter"],
+                    "title": chunk["title"],
+                    "chars": 0,
+                    "chunks": 0,
+                }
+            )
+        result[-1]["chars"] += len(chunk["text"])
+        result[-1]["chunks"] += 1
+    return result
+
+
 @router.post("/documents/import")
 async def upload(file: UploadFile, project_id: str = Form()):
     data = await file.read(limit + 1)
@@ -116,7 +193,7 @@ async def upload(file: UploadFile, project_id: str = Form()):
     except Exception:
         raise HTTPException(422, "文件损坏或格式不正确")
     async with write() as db:
-        await get(db, Project, project_id)
+        reject_short(await get(db, Project, project_id), "短篇模式不支持导入文档")
         doc = Document(
             id=uid(),
             project_id=project_id,
@@ -126,6 +203,73 @@ async def upload(file: UploadFile, project_id: str = Form()):
         )
         db.add(doc)
         return {"id": doc.id, "name": doc.name, "chunks": chunks}
+
+
+async def replace_document_chunks(db, doc, chunks):
+    doc.chunks = chunks
+    entries = await rows(db, Entry, doc.project_id)
+    affected = set()
+    for entry in entries:
+        meta = entry.meta or {}
+        sources = {meta.get("source")} | {
+            ref.get("source")
+            for ref in meta.get("sources", [])
+            if isinstance(ref, dict)
+        }
+        if doc.id in sources:
+            entry.stale = True
+            affected.add(entry.id)
+    if affected:
+        await invalidate(db, doc.project_id, affected)
+    for draft in await rows(db, Draft, doc.project_id):
+        if draft.status == "pending" and (draft.meta or {}).get("source") == doc.id:
+            draft.stale = True
+    return {
+        "id": doc.id,
+        "name": doc.name,
+        "chunks": chunks,
+        "chapters": split_summary(chunks),
+    }
+
+
+@router.post("/documents/{id}/split/preview")
+async def preview_split(id: str, options: SplitOptions):
+    async with Session() as db:
+        doc = await get(db, Document, id)
+        try:
+            chunks = await run_in_threadpool(
+                parse,
+                doc.name,
+                doc.original,
+                options.mode,
+                options.pattern,
+                options.max_chars,
+            )
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(422, "文件损坏或格式不正确")
+        return {"chapters": split_summary(chunks), "total_chunks": len(chunks)}
+
+
+@router.post("/documents/{id}/split")
+async def resplit(id: str, options: SplitOptions):
+    async with write() as db:
+        doc = await get(db, Document, id)
+        try:
+            chunks = await run_in_threadpool(
+                parse,
+                doc.name,
+                doc.original,
+                options.mode,
+                options.pattern,
+                options.max_chars,
+            )
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(422, "文件损坏或格式不正确")
+        return await replace_document_chunks(db, doc, chunks)
 
 
 @router.get("/documents/{id}")
@@ -155,38 +299,105 @@ async def remove_document(id: str):
         return {"ok": True}
 
 
-@router.post("/documents/{id}/preserve")
-async def protect(id: str):
-    async with write() as db:
-        doc = await get(db, Document, id)
-        entries = await rows(db, Entry, doc.project_id)
-        story = next(e for e in entries if e.kind == "story")
-        volume = await create_entry(
-            db, doc.project_id, New(kind="volume", parent=story.id, title=doc.name)
-        )
-        from itertools import groupby
+def document_chapters(chunks):
+    from itertools import groupby
 
-        for n, chunks in groupby(doc.chunks, key=lambda c: c["chapter"]):
-            parts = list(chunks)
-            body = "".join(p["text"] for p in parts)
-            e = await create_entry(
+    result = []
+    for chapter_no, group in groupby(chunks, key=lambda c: c["chapter"]):
+        parts = list(group)
+        body = "".join(p.get("text", "") for p in parts)
+        title = (parts[0].get("title") or "").strip() or "未命名章节"
+        result.append((chapter_no, title, body))
+    return result
+
+
+async def merge_document_into_project(db, doc):
+    """Create or synchronize project volume/chapters from current document chunks."""
+    reject_short(await get(db, Project, doc.project_id), "短篇模式不支持合并文档")
+    entries = await rows(db, Entry, doc.project_id)
+    story = next(e for e in entries if e.kind == "story")
+    ordered = chapters(entries)
+    existing = [
+        e
+        for e in ordered
+        if (e.meta or {}).get("source") == doc.id
+        and "protected" in (e.meta or {})
+    ]
+    volume = None
+    if existing:
+        volume = next(
+            (
+                e
+                for e in entries
+                if e.id == existing[0].parent and e.kind in ("volume", "story")
+            ),
+            None,
+        )
+        if volume is None or volume.kind != "volume":
+            volume = None
+    if volume is None:
+        volume = await create_entry(
+            db,
+            doc.project_id,
+            New(kind="volume", parent=story.id, title=doc.name, meta={"source": doc.id}),
+        )
+        existing = []
+    prior = list(existing)
+    data = document_chapters(doc.chunks)
+    changed = set()
+    for index, (chapter_no, title, body) in enumerate(data):
+        protected = [line for line in body.split("\n") if line]
+        meta_updates = {
+            "protected": protected,
+            "source": doc.id,
+            "chapter": chapter_no,
+            "source_chapter": chapter_no,
+        }
+        if index < len(prior):
+            entry = prior[index]
+            meta = dict(entry.meta or {})
+            meta.update(meta_updates)
+            if entry.title != title or entry.body != body or entry.meta != meta:
+                entry.title = title
+                entry.body = body
+                entry.meta = meta
+                entry.rich = to_doc(body)
+                entry.stale = False
+                entry.rev += 1
+                refresh_derived(entry)
+                changed.add(entry.id)
+            else:
+                entry.stale = False
+        else:
+            entry = await create_entry(
                 db,
                 doc.project_id,
                 New(
                     kind="chapter",
-                    title=parts[0]["title"],
+                    title=title,
                     parent=volume.id,
-                    meta={
-                        "protected": [s for s in body.split("\n") if s],
-                        "source": id,
-                        "chapter": n,
-                    },
+                    meta=dict(meta_updates),
                 ),
             )
-            e.body = body
-            e.rich = to_doc(body)
-            refresh_derived(e)
-        return volume
+            entry.body = body
+            entry.rich = to_doc(body)
+            refresh_derived(entry)
+    for extra in prior[len(data) :]:
+        if not extra.deleted:
+            extra.deleted = True
+            extra.rev += 1
+            refresh_derived(extra)
+            changed.add(extra.id)
+    if changed:
+        await invalidate(db, doc.project_id, changed)
+    return volume
+
+
+@router.post("/documents/{id}/preserve")
+async def protect(id: str):
+    async with write() as db:
+        doc = await get(db, Document, id)
+        return await merge_document_into_project(db, doc)
 
 
 def attachment(name, data):
@@ -231,11 +442,20 @@ async def export(pid: str, format: Literal["txt", "md", "docx", "writer"]):
             for doc in data["documents"]:
                 doc["original"] = base64.b64encode(doc["original"]).decode()
             return attachment(name, json.dumps(data, ensure_ascii=False))
-        items = chapters(await rows(db, Entry, pid))
+        all_entries = await rows(db, Entry, pid)
+        items = chapters(all_entries)
+        by_id = {e.id: e for e in all_entries}
+
+        def export_title(item):
+            parent = by_id.get(item.parent)
+            if parent is not None and parent.kind == "branch":
+                return f"【分支：{parent.title}】{item.title}"
+            return item.title
+
         if format == "docx":
             doc = Word()
             for item in items:
-                doc.add_heading(item.title, level=1)
+                doc.add_heading(export_title(item), level=1)
                 for s in item.body.split("\n"):
                     doc.add_paragraph(s)
             stream = BytesIO()
@@ -243,7 +463,10 @@ async def export(pid: str, format: Literal["txt", "md", "docx", "writer"]):
             return attachment(name, stream.getvalue())
         prefix = "## " if format == "md" else "【章节】"
         return attachment(
-            name, "\n\n".join(prefix + e.title + "\n\n" + e.body for e in items)
+            name,
+            "\n\n".join(
+                prefix + export_title(e) + "\n\n" + e.body for e in items
+            ),
         )
 
 

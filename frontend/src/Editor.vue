@@ -1,6 +1,15 @@
 <script setup lang="ts">
-import { computed, watch, ref, onMounted, defineAsyncComponent } from "vue";
+import {
+  computed,
+  watch,
+  ref,
+  onMounted,
+  onBeforeUnmount,
+  nextTick,
+  defineAsyncComponent,
+} from "vue";
 import { EditorContent, useEditor } from "@tiptap/vue-3";
+import { Fragment } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import {
   Undo2,
@@ -22,10 +31,25 @@ import {
   ALargeSmall,
   Trash2,
   FilePenLine,
+  ListChecks,
+  Check,
+  GitBranch,
 } from "lucide-vue-next";
 import { api, useWriter, group, type Data } from "./store";
-import { ElMessage, ElMessageBox } from "element-plus";
+import { ElDialog, ElMessage, ElMessageBox } from "element-plus";
 import { diffRows, summary } from "./diff";
+import {
+  locateIssueParagraphs,
+  reviewHighlightExtension,
+  type IssueLocation,
+} from "./review";
+import {
+  docFromBody,
+  ensureDocParagraphIds,
+  paragraphIdExtension,
+} from "./paragraphs";
+import { selectionHighlightExtension } from "./selection";
+import ShortPanel from "./ShortPanel.vue";
 const Relations = defineAsyncComponent(() => import("./Relations.vue"));
 const w = useWriter(),
   e = computed(() => w.current);
@@ -48,7 +72,63 @@ watch([font, size, line], () =>
 const characters = computed(() =>
   w.entries.filter((x) => x.kind === "character"),
 );
+const branchChapters = computed(() =>
+  e.value?.kind === "branch"
+    ? w.children(e.value.id).filter((x) => x.kind === "chapter")
+    : [],
+);
+const forkChapter = computed(() =>
+  e.value?.kind === "branch"
+    ? w.entries.find((x) => x.id === e.value.parent)
+    : undefined,
+);
+function eventPeopleText() {
+  return (e.value?.meta?.characters || []).join("、");
+}
+function setEventPeople(value: string) {
+  if (!e.value) return;
+  e.value.meta = {
+    ...(e.value.meta || {}),
+    characters: value
+      .split(/[、,，;；/|\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  };
+  w.changed();
+}
+function setEventChapter(value: string) {
+  if (!e.value) return;
+  const meta = { ...(e.value.meta || {}) };
+  if (value !== String(meta.chapter_id || "")) {
+    delete meta.order;
+    delete meta.chapter_title;
+    delete meta.paragraph_ids;
+    delete meta.paragraphs;
+  }
+  if (value) {
+    meta.chapter_id = value;
+    meta.source = "timeline_ledger";
+  } else {
+    delete meta.chapter_id;
+    delete meta.source;
+  }
+  e.value.meta = meta;
+  w.changed();
+}
+async function writeBranchChapter(id: string) {
+  await w.choose(id, "章纲");
+  w.assist("write");
+}
 const prose = computed(() => w.tab === "正文");
+const reviewLocations = ref<IssueLocation[]>([]);
+const activeParagraph = ref<number | null>(null);
+const highlightedParagraphId = ref("");
+let highlightTimer = 0;
+
+function normalizedDoc(rich: Data | undefined, body: string) {
+  return ensureDocParagraphIds(rich?.type ? rich : docFromBody(body));
+}
+
 const editor = useEditor({
   extensions: [
     StarterKit.configure({
@@ -61,14 +141,23 @@ const editor = useEditor({
       horizontalRule: false,
       link: false,
     }),
+    paragraphIdExtension(() => highlightedParagraphId.value),
+    reviewHighlightExtension(() => reviewLocations.value),
+    selectionHighlightExtension(() => ({
+      offset: w.sel.offset,
+      selection: w.sel.selection,
+      active: w.kind === "edit_selection",
+    })),
   ],
   editable: !e.value.locked,
-  content: e.value.rich.type ? e.value.rich : doc(e.value.body),
+  content: normalizedDoc(e.value.rich, e.value.body),
   onUpdate({ editor }) {
     if (!prose.value) return;
+    if (highlightedParagraphId.value) highlightedParagraphId.value = "";
     e.value.body = editor.getText({ blockSeparator: "\n" });
     e.value.rich = editor.getJSON();
     w.changed();
+    scheduleMarkerLayout();
   },
   onSelectionUpdate({ editor }) {
     const { from, to } = editor.state.selection;
@@ -79,15 +168,6 @@ const editor = useEditor({
     };
   },
 });
-function doc(body: string) {
-  return {
-    type: "doc",
-    content: body.split("\n").map((text) => ({
-      type: "paragraph",
-      content: text ? [{ type: "text", text }] : [],
-    })),
-  };
-}
 watch(
   () => e.value?.locked,
   (val) => editor.value?.setEditable(!val, false),
@@ -101,14 +181,345 @@ watch(
       editor.value.getText({ blockSeparator: "\n" }) !== e.value.body
     )
       editor.value.commands.setContent(
-        e.value.rich.type ? e.value.rich : doc(e.value.body),
+        normalizedDoc(e.value.rich, e.value.body),
         { emitUpdate: false },
       );
   },
 );
+
+function focusJumpedParagraph(target: {
+  entryId: string;
+  paragraphId: string;
+  nonce: number;
+} | null) {
+  if (!target || !prose.value || target.entryId !== e.value?.id) return;
+  highlightedParagraphId.value = target.paragraphId;
+  editor.value?.view.dispatch(editor.value.state.tr);
+  clearTimeout(highlightTimer);
+  highlightTimer = window.setTimeout(() => {
+    highlightedParagraphId.value = "";
+    if (editor.value) editor.value.view.dispatch(editor.value.state.tr);
+  }, 2400);
+  void nextTick(() => {
+    const el = proseWrap.value?.querySelector<HTMLElement>(
+      `[data-paragraph-id="${target.paragraphId}"]`,
+    );
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}
+watch(() => w.jumpParagraph, focusJumpedParagraph);
+const proseWrap = ref<HTMLElement>();
+const markerPositions = ref<
+  {
+    paragraph: number;
+    items: IssueLocation[];
+    count: number;
+    major: boolean;
+    top: number;
+  }[]
+>([]);
+const manualOpen = ref(false);
+const manualBusy = ref(false);
+const inlineBusy = ref(false);
+const manualParagraph = ref(0);
+const manualText = ref("");
+const manualIndices = ref<number[]>([]);
+const manualIssues = ref<IssueLocation[]>([]);
+const manualReviewId = ref("");
+let markerFrame = 0;
+let mappedReview = "",
+  mappedEntry = "",
+  mappedLines = -1;
+let resizeObserver: ResizeObserver | undefined;
+
+const latestReview = computed(() => {
+  const list = w.memory.filter((m) => m.target === e.value.id);
+  return list.length ? list[list.length - 1] : undefined;
+});
+const reviewSignature = computed(() => {
+  const record = latestReview.value;
+  if (!record) return "";
+  return [
+    record.id,
+    record.fingerprint || "",
+    ...(record.issues || []).map((issue: Data) =>
+      issue?.resolved || issue?.cleared ? "1" : "0",
+    ),
+  ].join(":");
+});
+const lineCount = computed(() => (e.value.body || "").split("\n").length);
+const issueGroups = computed(() => {
+  const grouped = new Map<number, IssueLocation[]>();
+  for (const item of reviewLocations.value) {
+    const list = grouped.get(item.paragraph) || [];
+    list.push(item);
+    grouped.set(item.paragraph, list);
+  }
+  return [...grouped.entries()]
+    .map(([paragraph, items]) => ({
+      paragraph,
+      items,
+      count: items.length,
+      major: items.some((item) => item.issue.severity === "major"),
+    }))
+    .sort((a, b) => a.paragraph - b.paragraph);
+});
+const activeGroup = computed(() => {
+  const groups = issueGroups.value;
+  if (!groups.length) return undefined;
+  return (
+    groups.find((group) => group.paragraph === activeParagraph.value) ||
+    groups[0]
+  );
+});
+const annotationTop = computed(() => {
+  const paragraph = activeGroup.value?.paragraph;
+  return (
+    markerPositions.value.find((item) => item.paragraph === paragraph)?.top ??
+    0
+  );
+});
+
+function refreshReviewDecorations() {
+  const ed = editor.value;
+  if (!ed || ed.isDestroyed) return;
+  ed.view.dispatch(ed.state.tr.setMeta("reviewHighlightRefresh", Date.now()));
+}
+function refreshSelectionDecorations() {
+  const ed = editor.value;
+  if (!ed || ed.isDestroyed) return;
+  ed.view.dispatch(
+    ed.state.tr.setMeta("selectionHighlightRefresh", Date.now()),
+  );
+}
+watch(
+  () => [w.sel.selection, w.sel.offset, w.kind],
+  () => refreshSelectionDecorations(),
+);
+function remapReview() {
+  const record = latestReview.value;
+  if (!record || !e.value.loaded) {
+    reviewLocations.value = [];
+    mappedReview = "";
+    mappedEntry = "";
+    mappedLines = -1;
+    return;
+  }
+  const signature = reviewSignature.value;
+  if (
+    signature === mappedReview &&
+    e.value.id === mappedEntry &&
+    lineCount.value === mappedLines
+  )
+    return;
+  reviewLocations.value = locateIssueParagraphs(
+    e.value.body || "",
+    record.issues || [],
+  );
+  mappedReview = signature;
+  mappedEntry = e.value.id;
+  mappedLines = lineCount.value;
+}
+function scheduleMarkerLayout() {
+  if (typeof window === "undefined" || typeof requestAnimationFrame === "undefined")
+    return;
+  if (markerFrame) cancelAnimationFrame(markerFrame);
+  markerFrame = requestAnimationFrame(() => {
+    markerFrame = 0;
+    void layoutMarkers();
+  });
+}
+async function layoutMarkers() {
+  await nextTick();
+  const wrap = proseWrap.value;
+  if (!wrap || !prose.value) {
+    markerPositions.value = [];
+    return;
+  }
+  const root = wrap.querySelector(".tiptap") as HTMLElement | null;
+  if (!root) {
+    markerPositions.value = [];
+    return;
+  }
+  const nodes = Array.from(root.children).filter(
+    (node): node is HTMLElement => node instanceof HTMLElement,
+  );
+  if (!nodes.length) {
+    markerPositions.value = [];
+    return;
+  }
+  const wrapRect = wrap.getBoundingClientRect();
+  markerPositions.value = issueGroups.value
+    .map((group) => {
+      const node = nodes[Math.min(group.paragraph, nodes.length - 1)];
+      if (!node) return null;
+      const rect = node.getBoundingClientRect();
+      return {
+        ...group,
+        top: rect.top - wrapRect.top + Math.min(10, Math.max(0, (rect.height - 24) / 2)),
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => !!item);
+}
+watch(
+  [reviewSignature, () => e.value?.id, () => e.value?.loaded, lineCount, prose],
+  () => {
+    remapReview();
+    nextTick(() => {
+      refreshReviewDecorations();
+      scheduleMarkerLayout();
+    });
+  },
+  { immediate: true },
+);
+watch(
+  issueGroups,
+  (groups) => {
+    if (!groups.some((group) => group.paragraph === activeParagraph.value)) {
+      activeParagraph.value = groups[0]?.paragraph ?? null;
+    }
+    scheduleMarkerLayout();
+  },
+  { deep: true },
+);
+watch(
+  [issueGroups, () => editor.value, lineCount],
+  () => {
+    scheduleMarkerLayout();
+  },
+  { deep: true },
+);
+watch(proseWrap, (element, old) => {
+  if (old && resizeObserver) resizeObserver.unobserve(old);
+  if (element && resizeObserver) resizeObserver.observe(element);
+  scheduleMarkerLayout();
+});
+
+function openManual(paragraph: number) {
+  const review = latestReview.value;
+  const group = issueGroups.value.find((item) => item.paragraph === paragraph);
+  if (!review || !group?.items.length) return;
+  if (e.value.locked) {
+    ElMessage.info("章节已锁定，请先解锁后再进行人工校对修复");
+    return;
+  }
+  manualReviewId.value = review.id;
+  manualParagraph.value = paragraph;
+  manualIssues.value = group.items;
+  manualIndices.value = group.items.map((item) => item.index);
+  manualText.value = (e.value.body || "").split("\n")[paragraph] || "";
+  manualOpen.value = true;
+}
+function activateParagraph(paragraph: number) {
+  activeParagraph.value = paragraph;
+  if (typeof window !== "undefined" && window.innerWidth < 1100) {
+    openManual(paragraph);
+  }
+}
+function onProseClick(event: MouseEvent) {
+  const target = (event.target as HTMLElement | null)?.closest?.(
+    ".review-highlight",
+  ) as HTMLElement | null;
+  if (!target) return;
+  const paragraph = Number(target.dataset.reviewParagraph);
+  if (Number.isInteger(paragraph)) activateParagraph(paragraph);
+}
+async function finishInline(paragraph: number) {
+  if (inlineBusy.value) return;
+  const review = latestReview.value;
+  const group = issueGroups.value.find((item) => item.paragraph === paragraph);
+  if (!review || !group?.items.length) return;
+  if (e.value.locked) {
+    ElMessage.info("章节已锁定，请先解锁后再进行人工校对修复");
+    return;
+  }
+  inlineBusy.value = true;
+  try {
+    await w.flush();
+    await api(`/memory-changes/${review.id}/manual-repair`, {
+      indices: group.items.map((item) => item.index),
+    });
+    await w.refresh(true);
+    ElMessage.success("该段人工校对修复已完成");
+  } finally {
+    inlineBusy.value = false;
+  }
+}
+function openFirstReview() {
+  if (!issueGroups.value.length) {
+    ElMessage.info("当前章节没有待处理的校对建议");
+    return;
+  }
+  openManual(issueGroups.value[0].paragraph);
+}
+function applyParagraphEdit(index: number, text: string) {
+  const ed = editor.value;
+  if (!ed) return false;
+  let foundOffset = -1;
+  let foundNode: any = null;
+  ed.state.doc.forEach((node, offset, childIndex) => {
+    if (childIndex === index) {
+      foundOffset = offset;
+      foundNode = node;
+    }
+  });
+  if (foundOffset < 0 || !foundNode) return false;
+  const lines = text.split(/\r?\n/);
+  if (lines.length === 1 && foundNode.textContent === lines[0]) return false;
+  const nodes = lines.map((line, i) =>
+    ed.schema.nodes.paragraph.create(
+      i === 0 && foundNode.attrs?.id ? { id: foundNode.attrs.id } : null,
+      line ? ed.schema.text(line) : undefined,
+    ),
+  );
+  const tr = ed.state.tr.replaceWith(
+    foundOffset,
+    foundOffset + foundNode.nodeSize,
+    Fragment.fromArray(nodes),
+  );
+  ed.view.dispatch(tr);
+  return true;
+}
+async function finishManual() {
+  if (manualBusy.value || !manualReviewId.value) return;
+  manualBusy.value = true;
+  try {
+    applyParagraphEdit(manualParagraph.value, manualText.value);
+    await w.flush();
+    await api(`/memory-changes/${manualReviewId.value}/manual-repair`, {
+      indices: manualIndices.value,
+    });
+    manualOpen.value = false;
+    await w.refresh(true);
+    ElMessage.success("人工校对修复已完成");
+  } finally {
+    manualBusy.value = false;
+  }
+}
+
 onMounted(async () => {
   if (w.tab === "历史版本")
     versions.value = await api(`/chapters/${e.value.id}/versions`);
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", scheduleMarkerLayout);
+  }
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(scheduleMarkerLayout);
+    if (proseWrap.value) resizeObserver.observe(proseWrap.value);
+  }
+  scheduleMarkerLayout();
+  if (w.jumpParagraph && w.jumpParagraph.entryId === e.value?.id) {
+    focusJumpedParagraph(w.jumpParagraph);
+  }
+});
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("resize", scheduleMarkerLayout);
+  }
+  clearTimeout(highlightTimer);
+  if (markerFrame && typeof cancelAnimationFrame !== "undefined")
+    cancelAnimationFrame(markerFrame);
+  resizeObserver?.disconnect();
 });
 async function restore(id: string) {
   if (
@@ -250,12 +661,28 @@ function scene(text: string) {
     </button>
     <div class="grow" />
     <button
-      v-if="e.kind === 'chapter'"
-      title="AI 修改章纲"
-      aria-label="AI 修改章纲"
+      v-if="e.kind === 'chapter' && reviewLocations.length"
+      title="人工校对修复"
+      aria-label="人工校对修复"
+      @click="openFirstReview"
+    >
+      <ListChecks /><span>人工校对</span>
+      <b class="review-count">{{ reviewLocations.length }}</b>
+    </button>
+    <button
+      v-if="e.kind === 'chapter' && !w.isShort"
+      title="AI 修改章节"
+      aria-label="AI 修改章节"
       @click="w.assist('revise')"
     >
       <FilePenLine /></button
+    ><button
+      v-if="e.kind === 'chapter' && !w.isShort"
+      title="创建分支"
+      aria-label="创建分支"
+      @click="w.createBranch(e.id)"
+    >
+      <GitBranch /></button
     ><button
       title="关联资料"
       aria-label="关联资料"
@@ -304,7 +731,9 @@ function scene(text: string) {
     ><button @click="find = false"><X /></button>
   </div>
   <div class="scroll">
-    <article>
+    <article
+      :class="{ 'has-review': prose && !!activeGroup, 'with-prose': prose }"
+    >
       <div class="line" v-if="e.stale || e.meta.protected">
         <small>{{
           e.stale ? "上游内容有变化" : "原稿段落已锁定"
@@ -328,7 +757,11 @@ function scene(text: string) {
           <Lock v-if="e.locked" /><LockOpen v-else />
         </button>
         <button
-          v-if="e.kind !== 'story' && w.tab !== '历史版本'"
+          v-if="
+            e.kind !== 'story' &&
+            w.tab !== '历史版本' &&
+            !(w.isShort && e.kind === 'chapter')
+          "
           title="移入回收站"
           aria-label="移入回收站"
           @click="remove"
@@ -336,23 +769,74 @@ function scene(text: string) {
           <Trash2 />
         </button>
       </div>
-      <EditorContent
+      <div
         v-if="prose"
-        :editor="editor"
-        class="prose"
-        :style="{
-          fontFamily: (
-            {
-              宋体: 'Songti SC, SimSun, serif',
-              楷体: 'KaiTi,serif',
-              黑体: 'Microsoft YaHei,sans-serif',
-              等线: 'DengXian,sans-serif',
-            } as Record<string, string>
-          )[font],
-          fontSize: size + 'px',
-          lineHeight: line,
-        }"
-      />
+        ref="proseWrap"
+        class="prose-wrap"
+        @click="onProseClick"
+      >
+        <EditorContent
+          :editor="editor"
+          class="prose"
+          :style="{
+            fontFamily: (
+              {
+                宋体: 'Songti SC, SimSun, serif',
+                楷体: 'KaiTi,serif',
+                黑体: 'Microsoft YaHei,sans-serif',
+                等线: 'DengXian,sans-serif',
+              } as Record<string, string>
+            )[font],
+            fontSize: size + 'px',
+            lineHeight: line,
+            '--prose-size': size + 'px',
+            '--prose-line': String(line),
+          }"
+        />
+        <aside
+          v-if="activeGroup"
+          class="review-annotation"
+          :style="{ top: annotationTop + 'px' }"
+          role="region"
+          aria-label="校对批注"
+          @click.stop
+        >
+          <div class="annotation-head">
+            <span class="sev" :class="activeGroup.major ? 'major' : 'minor'">
+              {{ activeGroup.major ? "严重" : "提示" }}
+            </span>
+            <b>第 {{ activeGroup.paragraph + 1 }} 段 · {{ activeGroup.count }} 条批注</b>
+          </div>
+          <div
+            v-for="item in activeGroup.items"
+            :key="item.index"
+            class="annotation-issue"
+            :class="{ major: item.issue.severity === 'major' }"
+          >
+            <b>{{
+              item.issue.severity === "major" ? "严重" : "提示"
+            }}</b>
+            <p>{{ item.issue.evidence }}</p>
+            <p class="suggestion">建议：{{ item.issue.suggestion }}</p>
+          </div>
+          <div class="annotation-actions">
+            <button
+              type="button"
+              @click="openManual(activeGroup.paragraph)"
+            >
+              修改文字
+            </button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="inlineBusy"
+              @click="finishInline(activeGroup.paragraph)"
+            >
+              <Check />{{ inlineBusy ? "保存中…" : "修复完成" }}
+            </button>
+          </div>
+        </aside>
+      </div>
       <template v-else-if="w.tab === '历史版本'">
         <p v-if="!versions.length">暂无历史版本</p>
         <details
@@ -395,7 +879,7 @@ function scene(text: string) {
           <button @click="w.add('scene', e.id)"><Plus />新建场景</button
           ><button @click="w.assist('scene')"><Sparkles />拆分场景</button>
         </div>
-        <section v-for="s in w.children(e.id)">
+        <section v-for="s in w.children(e.id).filter((x) => x.kind === 'scene')">
           <h3 @click="w.choose(s.id)">{{ s.title }}</h3>
           <pre>{{ s.content }}</pre>
           <div class="line">
@@ -404,27 +888,131 @@ function scene(text: string) {
           </div>
         </section>
       </template>
+      <template v-else-if="w.isShort && e.kind === 'chapter'">
+        <ShortPanel />
+      </template>
       <template v-else>
         <div class="line wrap">
-          <button @click="w.assist('expand')"><Sparkles />AI 扩展</button
-          ><button v-if="e.kind === 'chapter'" @click="w.assist('revise')">
-            <FilePenLine />修改章纲</button
-          ><button
+          <button
             v-if="e.kind === 'chapter'"
-            @click="w.assist('revise_batch')"
+            @click="w.assist('expand')"
           >
-            <FilePenLine />批量修改章纲</button
+            <Sparkles />拓展章纲</button
+          ><button v-else @click="w.assist('expand')">
+            <Sparkles />深化当前条目</button
+          ><button v-if="e.kind === 'chapter'" @click="w.assist('revise')">
+            <FilePenLine />修改章节</button
           ><button v-if="e.kind === 'story'" @click="w.assist('story')">
-            设计总纲</button
+            设计/提取总纲</button
           ><button
-            v-if="['story', 'volume'].includes(e.kind)"
-            @click="w.assist('chapter')"
+            v-if="['story', 'volume'].includes(e.kind) && !w.isShort"
+            @click="w.assist('split_outline')"
           >
-            拆分章节</button
+            拆分下级大纲</button
           ><button v-if="e.kind === 'chapter'" @click="w.assist('write')">
             生成正文</button
+          ><button v-if="e.kind === 'chapter'" @click="w.createBranch(e.id)">
+            <GitBranch />创建分支</button
           ><button v-if="e.parent" @click="w.choose(e.parent)">返回上级</button>
         </div>
+        <template v-if="e.kind === 'branch'">
+          <p>
+            <small
+              >分支起点：
+              <button v-if="forkChapter" class="linkish" @click="w.choose(e.parent)">
+                {{ forkChapter.title }}
+              </button>
+              · 本分支共 {{ branchChapters.length }} 章（各分支独立续写，互不串线）</small
+            >
+          </p>
+          <div class="line wrap">
+            <button @click="w.add('chapter', e.id)">
+              <Plus />新建分支章节
+            </button>
+          </div>
+          <section v-for="c in branchChapters" :key="c.id">
+            <h3 @click="w.choose(c.id)">{{ c.title }}</h3>
+            <pre>{{ c.content }}</pre>
+            <div class="line">
+              <button @click="w.choose(c.id)">编辑</button>
+              <button @click="writeBranchChapter(c.id)">生成正文</button>
+            </div>
+          </section>
+        </template>
+        <template v-if="e.kind === 'event'">
+          <div class="two">
+            <label
+              >账本时间<input
+                v-model="e.meta.time"
+                :readonly="e.locked"
+                @input="w.changed"
+            /></label>
+            <label
+              >相对上一事件/章节<input
+                v-model="e.meta.relative"
+                :readonly="e.locked"
+                @input="w.changed"
+            /></label>
+            <label
+              >客观间隔时长<input
+                v-model="e.meta.elapsed"
+                :readonly="e.locked"
+                @input="w.changed"
+            /></label>
+            <label
+              >地点<input
+                v-model="e.meta.location"
+                :readonly="e.locked"
+                @input="w.changed"
+            /></label>
+            <label
+              >人物<input
+                :value="eventPeopleText()"
+                :readonly="e.locked"
+                @input="setEventPeople(($event.target as HTMLInputElement).value)"
+            /></label>
+            <label
+              >置信度<select
+                v-model="e.meta.confidence"
+                :disabled="e.locked"
+                @change="w.changed"
+              >
+                <option value="explicit">明确</option>
+                <option value="inferred">推断</option>
+                <option value="uncertain">不确定</option>
+              </select></label
+            >
+            <label
+              >关联章节<select
+                :value="e.meta.chapter_id || ''"
+                :disabled="e.locked"
+                @change="
+                  setEventChapter(($event.target as HTMLSelectElement).value)
+                "
+              >
+                <option value="">独立世界事件（不关联章节账本）</option>
+                <option v-for="c in w.chapters" :key="c.id" :value="c.id">
+                  {{ c.title }}
+                </option>
+              </select></label
+            >
+          </div>
+          <label
+            >事件<textarea
+              v-model="e.content"
+              rows="3"
+              :readonly="e.locked"
+              @input="w.changed"
+              placeholder="发生了什么"
+          /></label>
+          <label
+            >事件备注/依据<input
+              v-model="e.meta.evidence"
+              :readonly="e.locked"
+              @input="w.changed"
+              placeholder="可选：简短剧情依据"
+          /></label>
+        </template>
         <div v-if="e.kind === 'relation'" class="two">
           <select
             v-for="k in ['from', 'to']"
@@ -436,6 +1024,7 @@ function scene(text: string) {
           </select>
         </div>
         <textarea
+          v-if="e.kind !== 'event'"
           class="notes"
           v-model="e.content"
           @input="w.changed"
@@ -470,4 +1059,52 @@ function scene(text: string) {
       </template>
     </article>
   </div>
+  <ElDialog
+    v-model="manualOpen"
+    title="人工校对修复"
+    width="min(92vw, 640px)"
+    append-to-body
+    top="7vh"
+  >
+    <div class="manual-review">
+      <p>
+        <small
+          >第 {{ manualParagraph + 1 }} 段 · 共
+          {{ manualIssues.length }}
+          项校对建议。可直接修改下方段落文字，也可关闭窗口后在正文中手工修改；
+          完成后点击“修复完成”标记并按当前版本更新审校记录。</small
+        >
+      </p>
+      <div
+        v-for="item in manualIssues"
+        :key="item.index"
+        class="manual-issue"
+      >
+        <b :class="{ error: item.issue.severity === 'major' }">{{
+          item.issue.severity === "major" ? "严重" : "提示"
+        }}</b>
+        <p>依据：{{ item.issue.evidence }}</p>
+        <p>建议：{{ item.issue.suggestion }}</p>
+      </div>
+      <label
+        >段落文字
+        <textarea v-model="manualText" rows="10" /></label
+      >
+      <div class="line wrap">
+        <small>将标记完成 {{ manualIndices.length }} 项人工修复</small>
+        <div class="grow" />
+        <button type="button" :disabled="manualBusy" @click="manualOpen = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="primary"
+          :disabled="manualBusy"
+          @click="finishManual"
+        >
+          <Check />{{ manualBusy ? "保存中…" : "修复完成" }}
+        </button>
+      </div>
+    </div>
+  </ElDialog>
 </template>

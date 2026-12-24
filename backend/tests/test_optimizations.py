@@ -261,7 +261,8 @@ def test_fingerprints_flag_changes_and_versions(api, monkeypatch):
     current = ok(api.get("chapters/" + ch["id"]))
     assert current["fingerprint"] == fp
     assert len(ok(api.get(f"chapters/{ch['id']}/versions"))) == flags_before
-    # A review survives flag toggles but becomes stale on real text changes.
+    # A review survives flag toggles; manual text edits do not automatically
+    # expire the review result, but it is no longer current for the new text.
     ok(
         api.post(
             "generations",
@@ -275,6 +276,7 @@ def test_fingerprints_flag_changes_and_versions(api, monkeypatch):
     reviewed = wait(api, book)
     review = reviewed["memory"][0]
     assert review["fingerprint"] == fp
+    initial_status = review["status"]
     ip = ok(api.get("chapters/" + ch["id"]))
     locked = ok(
         api.patch(
@@ -296,7 +298,7 @@ def test_fingerprints_flag_changes_and_versions(api, monkeypatch):
     )
     assert changed["fingerprint"] != fp
     data = ok(api.get(book))
-    assert data["memory"][0]["status"] == "stale"
+    assert data["memory"][0]["status"] == initial_status
     assert "usable_rev" not in data["memory"][0]
 
 
@@ -364,7 +366,7 @@ def test_migration_backfills_matching_fingerprints(scratch_dir):
             assert entry_row[0] == draft_fp
             draft_row = conn.execute(text("select fingerprint from drafts")).one()
             assert draft_row[0] == draft_fp
-            assert conn.scalar(text("select version_num from alembic_version")) == "005"
+            assert conn.scalar(text("select version_num from alembic_version")) == "006"
     finally:
         engine.dispose()
 
@@ -374,7 +376,20 @@ def test_revise_existing_chapter_outline(api, monkeypatch):
 
     async def fake(self, prompt, structured):
         prompts.append(str(prompt))
-        yield "修改后的章纲：夜晚抵达港口。", {}
+        yield json.dumps(
+            {
+                "changes": [
+                    {
+                        "action": "revise",
+                        "chapter": 1,
+                        "title": "第一章 夜航",
+                        "reason": "调整抵达时间",
+                        "content": "修改后的章纲：夜晚抵达港口。",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ), {}
 
     monkeypatch.setattr(Provider, "stream", fake)
     book, root, ch = setup(api)
@@ -432,6 +447,7 @@ def test_revise_existing_chapter_outline(api, monkeypatch):
         api.post("drafts/" + draft["id"] + "/accept", json={"mode": "replace"})
     )
     assert accepted["id"] == ch["id"]
+    assert accepted["title"] == "第一章 夜航"
     assert accepted["content"] == "修改后的章纲：夜晚抵达港口。"
     assert accepted["body"] == "已有正文"
     assert len(ok(api.get(book))["entries"]) == before_count
@@ -741,7 +757,7 @@ def test_batch_revise_outlines_ai_selects_chapters(api, monkeypatch):
     async def fake(self, prompt, structured):
         text = str(prompt)
         prompts.append(text)
-        if "批量修改章纲" in text:
+        if "批量修改章节" in text:
             if "无需修改" in text:
                 yield json.dumps({"changes": []}), {}
             else:
@@ -810,13 +826,13 @@ def test_batch_revise_outlines_ai_selects_chapters(api, monkeypatch):
             },
         )
     )
-    assert "批量修改章纲" in preview["prompt"]
+    assert "批量修改章节" in preview["prompt"]
     assert "第一章原章纲" in preview["prompt"]
     assert "第二章原章纲" in preview["prompt"]
     assert "第三章原章纲" in preview["prompt"]
     assert "统一夜晚时间线" in preview["prompt"]
     assert "第1章" in preview["prompt"]
-    task = ok(
+    ok(
         api.post(
             "generations",
             json={

@@ -334,7 +334,7 @@ test("review fixes use only checked issues and story sections are accepted toget
     await dialog.getByText("采纳修复稿").click();
     await expect(page.locator(".tiptap")).toContainText("他已回港。");
     await page.getByRole("button", { name: "故事总纲", exact: true }).click();
-    await page.getByRole("button", { name: "设计总纲", exact: true }).click();
+    await page.getByRole("button", { name: "设计/提取总纲", exact: true }).click();
     await page.getByTitle("发送", { exact: true }).click();
     await page.getByText("对比与采纳").click();
     await dialog.getByText("采纳总纲").click();
@@ -353,8 +353,18 @@ test("revise existing chapter outline with AI", async ({ page, request }) => {
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       const prompt = JSON.parse(raw).messages[0].content;
-      const content = prompt.includes("修改已有章纲")
-        ? "修改后的章纲：夜晚抵达港口。"
+      const content = prompt.includes("修改当前章节")
+        ? JSON.stringify({
+            changes: [
+              {
+                action: "revise",
+                chapter: 1,
+                title: "第一章 夜航",
+                reason: "调整抵达时间",
+                content: "修改后的章纲：夜晚抵达港口。",
+              },
+            ],
+          })
         : "未预期请求";
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.end(
@@ -396,7 +406,7 @@ test("revise existing chapter outline with AI", async ({ page, request }) => {
     });
     await page.goto(`/#/${book.id}/${chapter.id}`);
     await expect(page.locator(".tiptap")).toContainText("已有正文");
-    await page.getByTitle("AI 修改章纲").click();
+    await page.getByTitle("AI 修改章节").click();
     await page.getByTitle("创作任务").selectOption("revise");
     await page
       .locator(".composer textarea")
@@ -408,7 +418,8 @@ test("revise existing chapter outline with AI", async ({ page, request }) => {
     await expect(dialog.locator("textarea").first()).toHaveValue(
       "原始章纲：傍晚抵达港口",
     );
-    await dialog.getByText("采纳修改后的章纲").click();
+    await expect(dialog.locator(".candidate-title")).toHaveValue("第一章 夜航");
+    await dialog.getByText("采纳修改后的章节").click();
     await page.getByRole("button", { name: "章纲", exact: true }).click();
     await expect(page.locator("textarea.notes")).toHaveValue(
       "修改后的章纲：夜晚抵达港口。",

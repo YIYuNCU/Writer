@@ -4,14 +4,17 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import (  # noqa: F401
+    assist,
     context,
     documents,
     library,
     providers,
     sample,
+    short,
     tasks,
     websearch,
 )
+from .agent import router as agent_router
 from .db import ROOT
 
 app = FastAPI(title="Writer", lifespan=tasks.lifespan)
@@ -36,8 +39,9 @@ async def local(request: Request, call_next):
     return await call_next(request)
 
 
-for module in (documents, providers, context, tasks, library, websearch):
+for module in (assist, documents, providers, context, tasks, short, library, websearch):
     app.include_router(module.router, prefix="/api/v1")
+app.include_router(agent_router.router, prefix="/api/v1")
 
 dist = ROOT / "frontend" / "dist"
 if dist.exists():

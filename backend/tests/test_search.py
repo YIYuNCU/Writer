@@ -268,6 +268,208 @@ def test_search_endpoint_deepseek_mimo_ddg(api, monkeypatch):
     assert auto["provider"] == "ddg"
 
 
+def test_search_reuses_model_profile_keys(api, monkeypatch):
+    store = {}
+    monkeypatch.setattr(
+        websearch.keyring,
+        "set_password",
+        lambda service, account, value: store.__setitem__((service, account), value),
+    )
+    monkeypatch.setattr(
+        websearch.keyring,
+        "get_password",
+        lambda service, account: store.get((service, account)),
+    )
+    monkeypatch.setattr(
+        websearch.keyring,
+        "delete_password",
+        lambda service, account: store.pop((service, account), None),
+    )
+    book, _root, _ch = setup(api)
+    pid = book.split("/")[-1]
+    ds = ok(
+        api.post(
+            "llm/profiles",
+            json={
+                "name": "普通 DeepSeek 模型",
+                "protocol": "compatible",
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "api_key": "sk-model-deepseek",
+            },
+        )
+    )
+    mimo = ok(
+        api.post(
+            "llm/profiles",
+            json={
+                "name": "普通 MiMo 模型",
+                "protocol": "compatible",
+                "base_url": "https://api.xiaomimimo.com/v1",
+                "model": "mimo-v2.5-pro",
+                "api_key": "sk-model-mimo",
+            },
+        )
+    )
+    assert ds["has_key"] is True and mimo["has_key"] is True
+    delivered = ok(
+        api.put(
+            "settings/search",
+            json={
+                "provider": "auto",
+                "deepseek_base_url": "https://api.deepseek.com",
+                "mimo_base_url": "https://api.xiaomimimo.com/v1",
+                "mimo_model": "mimo-v2.5-pro",
+                "count": 3,
+                "max_keyword": 2,
+                "clear_deepseek_key": True,
+                "clear_mimo_key": True,
+            },
+        )
+    )
+    assert delivered["has_key"] == {"deepseek": False, "mimo": False}
+    assert delivered["reuse"] == {"deepseek": True, "mimo": True}
+    loaded = ok(api.get("settings/search"))
+    assert loaded["has_key"] == {"deepseek": False, "mimo": False}
+    assert loaded["reuse"] == {"deepseek": True, "mimo": True}
+
+    calls = []
+
+    async def upstream(self, request):
+        calls.append(request)
+        url = str(request.url)
+        if "api.deepseek.com" in url:
+            assert request.headers["authorization"] == "Bearer sk-model-deepseek"
+            body = json.loads(request.content)
+            assert body["query"] == "复用模型密钥"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "复用模型密钥结果",
+                            "url": "https://example.com/model-key",
+                            "snippet": "来自模型服务密钥",
+                            "content": "复用模型密钥内容",
+                        }
+                    ]
+                },
+            )
+        if "xiaomimimo.com" in url:
+            assert request.headers["api-key"] == "sk-model-mimo"
+            assert request.headers["authorization"] == "Bearer sk-model-mimo"
+            body = json.loads(request.content)
+            assert body["model"] == "mimo-v2.5-pro"
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "MiMo 复用结果",
+                                "annotations": [
+                                    {
+                                        "url_citation": {
+                                            "title": "MiMo 模型密钥来源",
+                                            "url": "https://example.com/mimo-key",
+                                            "content": "内容",
+                                        }
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, text="not found")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", upstream)
+    deepseek = ok(
+        api.post(
+            f"projects/{pid}/research/search",
+            json={"query": "复用模型密钥", "provider": "deepseek"},
+        )
+    )
+    assert deepseek["provider"] == "deepseek"
+    assert deepseek["results"][0]["url"] == "https://example.com/model-key"
+    assert any("api.deepseek.com" in str(r.url) for r in calls)
+    assert calls[-1].headers["authorization"] == "Bearer sk-model-deepseek"
+    mimo_result = ok(
+        api.post(
+            f"projects/{pid}/research/search",
+            json={"query": "复用模型密钥", "provider": "mimo"},
+        )
+    )
+    assert mimo_result["provider"] == "mimo"
+    assert mimo_result["results"][0]["url"] == "https://example.com/mimo-key"
+
+
+def test_search_reuses_custom_deepseek_profile_key_at_profile_base(api, monkeypatch):
+    store = {}
+    monkeypatch.setattr(
+        websearch.keyring,
+        "get_password",
+        lambda service, account: store.get((service, account)),
+    )
+    monkeypatch.setattr(
+        websearch.keyring,
+        "set_password",
+        lambda service, account, value: store.__setitem__((service, account), value),
+    )
+    monkeypatch.setattr(
+        websearch.keyring,
+        "delete_password",
+        lambda service, account: store.pop((service, account), None),
+    )
+    book, _root, _ch = setup(api)
+    pid = book.split("/")[-1]
+    ok(
+        api.post(
+            "llm/profiles",
+            json={
+                "name": "DeepSeek 兼容入口",
+                "protocol": "compatible",
+                "base_url": "https://gateway.example/v1",
+                "model": "deepseek-chat",
+                "api_key": "sk-gateway-deepseek",
+            },
+        )
+    )
+    loaded = ok(api.get("settings/search"))
+    assert loaded["reuse"]["deepseek"] is True
+    calls = []
+
+    async def upstream(self, request):
+        calls.append(request)
+        assert request.url.host == "gateway.example"
+        assert request.url.path == "/v1/tools/search"
+        assert request.headers["authorization"] == "Bearer sk-gateway-deepseek"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "兼容入口结果",
+                        "url": "https://example.com/gateway",
+                        "snippet": "摘要",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", upstream)
+    result = ok(
+        api.post(
+            f"projects/{pid}/research/search",
+            json={"query": "测试自定义入口", "provider": "deepseek"},
+        )
+    )
+    assert result["provider"] == "deepseek"
+    assert result["results"][0]["url"] == "https://example.com/gateway"
+    assert len(calls) == 1
+    assert calls[0].url.host == "gateway.example"
+
+
 def test_search_missing_key_error(api):
     book, _root, _ch = setup(api)
     pid = book.split("/")[-1]

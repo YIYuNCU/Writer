@@ -319,11 +319,29 @@ def test_repair_after_marking_chapter_reviewed(api, model, kind):
 
 
 def test_flag_change_cannot_reactivate_invalidated_review(api, model):
-    book, request, _, data = review_chapter(api)
-    root = data["entries"][0]
-    ok(api.patch("entries/" + root["id"], json={"rev": 1, "content": "审校后改掉总纲"}))
-    ok(api.patch("chapters/" + request["target"], json={"rev": 2, "stale": False}))
+    book, request, _, _ = review_chapter(api)
+    url = "chapters/" + request["target"]
+    current = ok(api.get(url))
+    ok(api.patch(url, json={"rev": current["rev"], "body": "审校后改掉正文"}))
+    current = ok(api.get(url))
+    ok(api.patch(url, json={"rev": current["rev"], "stale": False}))
     review = ok(api.get(book))["memory"][0]
-    assert review["status"] == "stale" and "usable_rev" not in review
+    assert review["status"] == "pending" and "usable_rev" not in review
     assert api.post("generations", json=request).status_code == 409
     assert api.post("memory-changes/" + review["id"] + "/confirm").status_code == 409
+
+
+def test_manual_upstream_edit_keeps_downstream_review_usable(api, model):
+    book, request, _, _ = review_chapter(api)
+    root = ok(api.get(book))["entries"][0]
+    ok(
+        api.patch(
+            "entries/" + root["id"],
+            json={"rev": root["rev"], "content": "作者手动修改总纲"},
+        )
+    )
+    chapter = ok(api.get("chapters/" + request["target"]))
+    assert chapter["stale"] is True
+    review = ok(api.get(book))["memory"][0]
+    assert review["status"] == "pending"
+    assert api.post("generations/preview", json=request).status_code == 200

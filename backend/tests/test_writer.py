@@ -179,7 +179,9 @@ def test_batch(api, monkeypatch):
     for d in data["drafts"][1:]:
         ok(api.post("drafts/" + d["id"] + "/accept", json={}))
     ok(api.patch("chapters/" + ch["id"], json={"rev": 3, "body": "作者修改"}))
-    assert all(m["status"] == "stale" for m in ok(api.get(book))["memory"])
+    memories = ok(api.get(book))["memory"]
+    # Manual edits no longer auto-expire review results; the author decides.
+    assert memories and all(m["status"] != "stale" for m in memories)
 
 
 def test_race(api, monkeypatch):

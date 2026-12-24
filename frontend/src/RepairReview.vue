@@ -11,10 +11,18 @@ const chapter = w.entries.find((e) => e.id === review?.target);
 const draft = review?.draft_id
   ? w.drafts.find((d) => d.id === review.draft_id && d.status === "pending")
   : undefined;
+const items = computed(() =>
+  (review?.issues || [])
+    .map((issue: Data, index: number) => ({ issue, index }))
+    .filter(
+      (item: { issue: Data }) => !item.issue?.resolved && !item.issue?.cleared,
+    ),
+);
 const selected = ref<number[]>(
-  request.issue_indices?.slice() ??
-    review?.issues.map((_: Data, i: number) => i) ??
-    [],
+  (request.issue_indices?.filter(
+    (index: number) =>
+      items.value.some((item: { index: number }) => item.index === index),
+  ) ?? items.value.map((item: { index: number }) => item.index)).slice(),
 );
 const instruction = ref<string>(request.instruction);
 const preview = ref(""),
@@ -85,11 +93,17 @@ async function submit(look = false) {
       <p>{{ review.details.summary }}</p>
       <pre>{{ draft?.content ?? chapter.body }}</pre>
     </details>
-    <label class="tick issue" v-for="(issue, i) in review.issues" :key="i">
-      <input v-model="selected" type="checkbox" :value="i" :disabled="busy" />
+    <p v-if="!items.length" class="error" role="alert">
+      该审校记录的问题已全部人工修复。
+    </p>
+    <label class="tick issue" v-for="item in items" :key="item.index">
+      <input v-model="selected" type="checkbox" :value="item.index" :disabled="busy" />
       <span
-        ><b>{{ issue.severity === "major" ? "严重" : "提示" }}：</b
-        >{{ issue.evidence }}<br />建议：{{ issue.suggestion }}</span
+        ><b
+          >{{
+            item.issue.severity === "major" ? "严重" : "提示"
+          }}：</b
+        >{{ item.issue.evidence }}<br />建议：{{ item.issue.suggestion }}</span
       >
     </label>
     <label
@@ -101,7 +115,7 @@ async function submit(look = false) {
       />
     </label>
     <div class="line wrap">
-      <small>已选 {{ selected.length }} / {{ review.issues.length }} 项</small>
+      <small>已选 {{ selected.length }} / {{ items.length }} 项</small>
       <div class="grow" />
       <button @click="w.show('')">暂不修复</button>
       <button @click="submit(true)" :disabled="!ready"><Eye />预览请求</button>

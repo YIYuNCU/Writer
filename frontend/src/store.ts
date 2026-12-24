@@ -26,6 +26,7 @@ export const labels: Record<string, string> = {
   story: "故事总纲",
   volume: "卷纲",
   chapter: "章纲",
+  branch: "分支",
   scene: "场景",
   character: "人物档案",
   relation: "人物关系",
@@ -42,33 +43,66 @@ export const labels: Record<string, string> = {
 export const actions: Record<string, string> = {
   chat: "自由对话",
   continue: "续写正文",
+  edit_selection: "编辑选区",
+  write: "生成正文",
+  review: "一致性审校",
+  repair: "审校修复",
+  revise: "修改章节",
+  story: "设计/提取总纲",
+  split_outline: "拆分下级大纲",
+  expand: "深化当前条目",
+  character: "人物设计",
+  style: "提取风格",
+  extract: "提取章纲",
+  extract_timeline: "提取时间线",
+  ai_split: "AI 拆分章节",
+  cross_review: "跨章修改预审",
+  event_line: "设计事件线",
+  write_events: "按事件写作",
+  // Legacy task/draft types kept so historical records still display.
   develop: "扩写选区",
   polish: "润色文字",
   rewrite: "改写选区",
   shorten: "精简选区",
-  write: "生成正文",
-  review: "一致性审校",
-  repair: "审校修复",
-  revise: "修改章纲",
-  revise_batch: "批量修改章纲",
-  story: "设计总纲",
+  revise_batch: "批量修改章节",
+  extract_story: "提取总纲",
+  expand_outline: "拓展章纲",
   volume: "拆分卷纲",
   chapter: "生成章纲",
   scene: "拆分场景",
-  expand: "扩展当前大纲或设定",
-  character: "人物设计",
-  style: "提取风格",
-  extract: "提取章纲",
   summary: "章节摘要",
 };
+export const hiddenActions = new Set([
+  "develop",
+  "polish",
+  "rewrite",
+  "shorten",
+  "revise_batch",
+  "extract_story",
+  "expand_outline",
+  "volume",
+  "chapter",
+  "scene",
+  "summary",
+  "cross_review",
+  "event_line",
+  "write_events",
+]);
+export const actionOptions = Object.fromEntries(
+  Object.entries(actions).filter(([key]) => !hiddenActions.has(key)),
+);
 export const stages: Record<string, string> = {
   extract: "提取人物",
   identify: "身份判定",
   integrate: "资料整合",
   observe: "分析风格",
   synthesize: "整合风格",
+  observe_story: "提取原文要点",
+  synthesize_story: "汇总原文总纲",
+  split_chunk: "识别章节边界",
   local: "本地整理",
   plan: "生成批次时间线",
+  selection_research: "联网检索准备",
 };
 export const stats: Record<string, string> = {
   queued: "排队中",
@@ -83,8 +117,13 @@ export const stats: Record<string, string> = {
   confirmed: "已确认",
 };
 export function reviewCurrent(record: Data, chapter?: Entry) {
+  if (!chapter || record.stale) return false;
+  if (record.status === "stale") {
+    // Upstream edits keep the review usable while this chapter's own text is
+    // unchanged; the author decides whether to re-review.
+    return !!record.fingerprint && record.fingerprint === chapter.fingerprint;
+  }
   return (
-    !!chapter &&
     record.status !== "stale" &&
     !record.stale &&
     (record.usable_rev ?? record.rev) === chapter.rev
@@ -93,7 +132,7 @@ export function reviewCurrent(record: Data, chapter?: Entry) {
 export const root = "/api/v1";
 export const count = (s: string) => [...(s || "").replace(/\s/g, "")].length;
 export function group(k: string) {
-  return ["story", "volume", "chapter", "scene"].includes(k)
+  return ["story", "volume", "chapter", "branch", "scene"].includes(k)
     ? "outline"
     : ["character", "relation"].includes(k)
       ? "characters"
@@ -174,6 +213,15 @@ export const useWriter = defineStore("writer", () => {
     documents = ref<Data[]>([]),
     tasks = ref<Data[]>([]),
     drafts = ref<Data[]>([]),
+    shortState = ref<Data>({
+      chapter_id: "",
+      rev: 0,
+      events: [],
+      next_index: 0,
+      written: 0,
+      total: 0,
+      words: 0,
+    }),
     memory = ref<Data[]>([]),
     usageSummary = ref<Data>({ count: 0 }),
     taskUsage = ref<Record<string, Data[]>>({}),
@@ -188,6 +236,7 @@ export const useWriter = defineStore("writer", () => {
     modal = ref(""),
     left = ref(innerWidth >= 880),
     right = ref(innerWidth >= 1120),
+    agentExpanded = ref(false),
     status = ref("已保存"),
     dirty = ref(false);
   const sel = ref({ selection: "", offset: 0 }),
@@ -195,22 +244,47 @@ export const useWriter = defineStore("writer", () => {
     instruction = ref(""),
     doc = ref<Data>({}),
     chunks = ref<number[]>([]),
-    candidate = ref<Data>({}),
+    candidate = ref<Data>({ content: "", meta: {} }),
     batch = ref<string[]>([]);
   const current = computed(() =>
       entries.value.find((e) => e.id === selected.value)!,
     ),
-    story = computed(() => entries.value.find((e) => e.kind === "story")!);
+    story = computed(() => entries.value.find((e) => e.kind === "story")!),
+    isShort = computed(() => book.value.info?.mode === "short");
+  function blankShortState() {
+    return {
+      chapter_id: "",
+      rev: 0,
+      events: [],
+      next_index: 0,
+      written: 0,
+      total: 0,
+      words: 0,
+    };
+  }
+  let shortSequence = 0;
   const children = (id: string) =>
     entries.value
       .filter((e) => e.parent === id)
       .sort((a, b) => a.position - b.position);
+  function outlineChapters(list: Entry[]): Entry[] {
+    const result: Entry[] = [];
+    for (const item of [...list].sort((a, b) => a.position - b.position)) {
+      if (item.kind === "chapter") {
+        result.push(item);
+        for (const branch of children(item.id).filter(
+          (x) => x.kind === "branch",
+        )) {
+          result.push(...outlineChapters(children(branch.id)));
+        }
+      } else if (item.kind === "volume" || item.kind === "branch") {
+        result.push(...outlineChapters(children(item.id)));
+      }
+    }
+    return result;
+  }
   const chapters = computed(() =>
-    story.value
-      ? children(story.value.id).flatMap((e) =>
-          e.kind === "volume" ? children(e.id) : [e],
-        )
-      : [],
+    story.value ? outlineChapters(children(story.value.id)) : [],
   );
   const total = computed(() =>
     chapters.value.reduce((n, e) => n + (e.word_count ?? count(e.body || "")), 0),
@@ -298,6 +372,12 @@ export const useWriter = defineStore("writer", () => {
         e.rev = result.rev;
         e.word_count = result.word_count ?? count(e.body);
         e.fingerprint = result.fingerprint || e.fingerprint;
+        if (result.rich?.type && !dirty.value) e.rich = result.rich;
+        if (!dirty.value) {
+          if (result.title !== undefined) e.title = result.title;
+          if (result.content !== undefined) e.content = result.content;
+          if (result.meta !== undefined) e.meta = result.meta;
+        }
         clearLocalDraft(e.id);
         browserStatus(idleStatus());
       } catch (err) {
@@ -379,8 +459,13 @@ export const useWriter = defineStore("writer", () => {
           ) {
             ElMessage.success(
               t.revise_count
-                ? `已生成 ${t.revise_count} 章章纲修改候选`
-                : "AI 判断当前章纲无需修改",
+                ? `已生成 ${t.revise_count} 条章节修改候选（含修改/新增/插入）`
+                : "AI 判断当前章节无需修改",
+            );
+          }
+          if (t.status === "done" && t.request?.kind === "ai_split") {
+            ElMessage.success(
+              `AI 拆分方案已生成：${t.split_count ?? 0} 章，请在候选中核对并应用`,
             );
           }
           scheduleRefresh();
@@ -389,6 +474,11 @@ export const useWriter = defineStore("writer", () => {
       }
       watchTasks();
     };
+  }
+  function syncCandidate() {
+    if (!candidate.value?.id) return;
+    const live = drafts.value.find((d) => d.id === candidate.value.id);
+    if (live) Object.assign(candidate.value, live);
   }
   async function refresh(onlyAI = false) {
     if (!onlyAI) await flush();
@@ -401,6 +491,7 @@ export const useWriter = defineStore("writer", () => {
       drafts.value = data.drafts;
       memory.value = data.memory;
       usageSummary.value = data.usage_summary;
+      syncCandidate();
       watchTasks();
       maybeAutoRepair();
       maybeAutoOpenRepairDraft();
@@ -457,6 +548,9 @@ export const useWriter = defineStore("writer", () => {
     drafts.value = ai.drafts;
     memory.value = ai.memory;
     usageSummary.value = ai.usage_summary;
+    syncCandidate();
+    if (isShort.value) await loadShort().catch(() => {});
+    else shortState.value = blankShortState();
     if (selected.value) {
       const cur = entries.value.find((e) => e.id === selected.value);
       if (!cur) {
@@ -527,6 +621,71 @@ export const useWriter = defineStore("writer", () => {
     }
     return merged;
   }
+  async function loadShort() {
+    if (!isShort.value) {
+      shortState.value = blankShortState();
+      return shortState.value;
+    }
+    const pid = book.value.id;
+    const sequence = ++shortSequence;
+    const data = await api(`/projects/${pid}/short/state`);
+    if (sequence !== shortSequence || pid !== book.value.id) return;
+    shortState.value = data;
+    return data;
+  }
+  async function saveEvents(events: Data[]) {
+    const pid = book.value.id;
+    try {
+      const data = await api(
+        `/projects/${pid}/short/events`,
+        { rev: shortState.value.rev ?? 0, events },
+        "PUT",
+        false,
+        true,
+      );
+      shortState.value = data;
+      await refresh();
+      return data;
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        ElMessage.warning("事件线已变化，已重新加载最新版本");
+        await loadShort().catch(() => {});
+      } else if (error instanceof ApiError) {
+        ElMessage.error(error.message);
+      }
+      throw error;
+    }
+  }
+  async function shortTarget() {
+    if (!shortState.value.chapter_id) await loadShort().catch(() => {});
+    return shortState.value.chapter_id || chapters.value[0]?.id || selected.value;
+  }
+  async function runEventLine(instruction = "") {
+    await flush();
+    const target = await shortTarget();
+    const task = await api("/generations", {
+      project_id: book.value.id,
+      kind: "event_line",
+      target,
+      instruction: instruction || "",
+    });
+    await refresh(true);
+    return task;
+  }
+  async function runWriteEvents(ids: string[], instruction = "") {
+    if (!ids.length) return;
+    await flush();
+    const target = await shortTarget();
+    const task = await api("/generations", {
+      project_id: book.value.id,
+      kind: "write_events",
+      target,
+      events: [...ids],
+      instruction: instruction || "",
+    });
+    await refresh(true);
+    return task;
+  }
   async function choose(id: string, view = "") {
     await flush();
     const e = entries.value.find((x) => x.id === id);
@@ -565,6 +724,8 @@ export const useWriter = defineStore("writer", () => {
     book.value = { id, info: {} };
     entries.value = [];
     selected.value = "";
+    shortSequence += 1;
+    shortState.value = blankShortState();
     await refresh();
     await choose(
       entries.value.find((e) => e.id === entry)?.id ||
@@ -633,6 +794,38 @@ export const useWriter = defineStore("writer", () => {
     });
     await refresh();
     await choose(e.id);
+  }
+  async function createBranch(forkChapterId: string) {
+    await flush();
+    const fork = entries.value.find((e) => e.id === forkChapterId);
+    if (!fork || fork.kind !== "chapter") return;
+    const title = await ElMessageBox.prompt("请输入分支名称", "创建分支", {
+      confirmButtonText: "下一步",
+      cancelButtonText: "取消",
+      inputPlaceholder: `例如：${fork.title}·另一条路`,
+      inputValidator: (value) => (!!value?.trim() || "分支名称不能为空"),
+    }).then(
+      (value) => value.value.trim(),
+      () => "",
+    );
+    if (!title) return;
+    const chapterTitle = await ElMessageBox.prompt("请输入分支首章标题", "创建分支章节", {
+      confirmButtonText: "创建",
+      cancelButtonText: "取消",
+      inputValue: `${fork.title}·分支`,
+      inputValidator: (value) => (!!value?.trim() || "章节标题不能为空"),
+    }).then(
+      (value) => value.value.trim(),
+      () => "",
+    );
+    if (!chapterTitle) return;
+    const result = await api(
+      `/projects/${book.value.id}/chapters/${fork.id}/branches`,
+      { title, chapter_title: chapterTitle },
+    );
+    await refresh();
+    if (result.chapter?.id) await choose(result.chapter.id);
+    ElMessage.success("分支已创建，可在此分支下继续新建章节与续写");
   }
   async function toggle(field: "locked" | "stale") {
     await flush();
@@ -811,8 +1004,8 @@ export const useWriter = defineStore("writer", () => {
     );
     if (!list.length) return;
     const ok = await ElMessageBox.confirm(
-      `将采纳 ${list.length} 章章纲修改并替换原章纲，确认？`,
-      "批量采纳章纲修改",
+      `将采纳 ${list.length} 章章节修改（含标题、章纲；新增/插入章节会创建新章节），确认？`,
+      "批量采纳章节修改",
       { confirmButtonText: "全部采纳", cancelButtonText: "取消" },
     ).then(
       () => true,
@@ -835,7 +1028,7 @@ export const useWriter = defineStore("writer", () => {
       }
     }
     await refresh();
-    if (done) ElMessage.success(`已采纳 ${done} 章章纲修改`);
+    if (done) ElMessage.success(`已采纳 ${done} 条章节修改`);
   }
   async function processResumeChains() {
     if (!resumeChains.size) return;
@@ -876,22 +1069,35 @@ export const useWriter = defineStore("writer", () => {
       ElMessage.success("重新审校通过，已继续原任务");
     }
   }
-  async function continueAfterRepair(entryId: string) {
+  async function continueAfterRepair(
+    entryId: string,
+    modifiedIds?: string[],
+    reviewTaskIds?: string[],
+  ) {
     const context = repairContext.value;
     repairContext.value = { target: "", sourceTaskId: "", auto: false };
-    let reviewTaskId = "";
-    try {
-      const created = await api("/generations", {
-        project_id: book.value.id,
-        target: entryId,
-        kind: "review",
-        include: ["outline", "lore", "memory", "style"],
-      });
-      reviewTaskId = created.id;
-    } catch {
-      // Error toast is already shown by api().
+    const ids = [
+      ...new Set(
+        (modifiedIds?.length ? modifiedIds : [entryId]).filter(Boolean),
+      ),
+    ];
+    const taskIds = [...(reviewTaskIds || [])];
+    if (!taskIds.length) {
+      for (const id of ids) {
+        try {
+          const created = await api("/generations", {
+            project_id: book.value.id,
+            target: id,
+            kind: "review",
+            include: ["outline", "lore", "memory", "style"],
+          });
+          if (created?.id) taskIds.push(created.id);
+        } catch {
+          // Error toast is already shown by api().
+        }
+      }
     }
-    if (reviewTaskId && context.sourceTaskId) {
+    if (taskIds.length && context.sourceTaskId) {
       const source = tasks.value.find((t) => t.id === context.sourceTaskId);
       if (source && source.status === "conflict") {
         // Keep the original batch/conflict task paused until the re-review
@@ -900,12 +1106,32 @@ export const useWriter = defineStore("writer", () => {
           context.sourceTaskId,
           ...(resumeChains.get(context.sourceTaskId) || []),
         ].filter((value, index, all) => all.indexOf(value) === index);
-        resumeChains.set(reviewTaskId, chain);
+        for (const taskId of taskIds) resumeChains.set(taskId, chain);
       }
     }
     await refresh(true);
-    if (reviewTaskId)
-      ElMessage.success("已采纳修复稿，正在自动重新审校；通过后将继续原任务");
+    if (taskIds.length)
+      ElMessage.success(
+        ids.length > 1
+          ? `已采纳修复稿，正在自动重新审校 ${ids.length} 个修改章节`
+          : "已采纳修复稿，正在自动重新审校；通过后将继续原任务",
+      );
+  }
+  async function runChatProposals(id: string, indices: number[]) {
+    const result = await api(`/drafts/${id}/chat-actions`, { indices });
+    await refresh(true);
+    return result;
+  }
+  const jumpParagraph = ref<{
+    entryId: string;
+    paragraphId: string;
+    nonce: number;
+  } | null>(null);
+  async function jumpToParagraph(entryId: string, paragraphId: string) {
+    if (!entryId || !paragraphId) return;
+    show("");
+    await choose(entryId, "正文");
+    jumpParagraph.value = { entryId, paragraphId, nonce: Date.now() };
   }
   async function inspect(d: Data) {
     candidate.value = d;
@@ -928,6 +1154,8 @@ export const useWriter = defineStore("writer", () => {
     tasks,
     drafts,
     memory,
+    jumpParagraph,
+    jumpToParagraph,
     usageSummary,
     taskUsage,
     selected,
@@ -936,6 +1164,7 @@ export const useWriter = defineStore("writer", () => {
     modal,
     left,
     right,
+    agentExpanded,
     status,
     dirty,
     sel,
@@ -947,6 +1176,8 @@ export const useWriter = defineStore("writer", () => {
     batch,
     current,
     story,
+    isShort,
+    shortState,
     children,
     chapters,
     total,
@@ -963,7 +1194,12 @@ export const useWriter = defineStore("writer", () => {
     saveBook,
     removeBook,
     add,
+    createBranch,
     toggle,
+    loadShort,
+    saveEvents,
+    runEventLine,
+    runWriteEvents,
     removeEntry,
     restoreEntry,
     resolveConflict,
@@ -975,6 +1211,7 @@ export const useWriter = defineStore("writer", () => {
     show,
     inspect,
     repair,
+    runChatProposals,
     acceptAllRevise,
     continueAfterRepair,
     repairRequest,
